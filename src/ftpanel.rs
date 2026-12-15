@@ -109,6 +109,10 @@ pub struct FtPanel {
     pub alerts: Alerts,
     alerted: HashSet<String>,
     banner: Option<(String, f64)>,
+    /// Contacts logged, for the programs that follow.
+    pub logged: Vec<Contact>,
+    /// The own slot under way was too far gone to start in: the next one is used.
+    late: bool,
 }
 
 /// Default log: next to the settings.
@@ -132,6 +136,7 @@ impl FtPanel {
         let log_path = s.text("adif_path").map(PathBuf::from).unwrap_or_else(default_log);
         let mut seq = Sequencer::new(&s.text("my_call").unwrap_or_default(), &s.text("my_grid").unwrap_or_default());
         seq.max_repeats = s.get("ft_max_repeats").unwrap_or(6);
+        seq.cq_after = s.get("ft_cq_after").unwrap_or(3);
         let cty_path = s.text("cty_path").map(PathBuf::from).filter(|p| p.is_file()).or_else(qo_all::dxcc::find_file);
         let alerts = Alerts {
             dxcc_show: s.get("alert_dxcc_show").unwrap_or(true),
@@ -162,6 +167,8 @@ impl FtPanel {
             alerts,
             alerted: HashSet::new(),
             banner: None,
+            logged: Vec::new(),
+            late: false,
         };
         panel.count_entities();
         panel
@@ -204,6 +211,7 @@ impl FtPanel {
         s.set("ft_audio_hz", self.audio_hz);
         s.set("ft_cq_odd", self.cq_odd);
         s.set("ft_max_repeats", self.seq.max_repeats);
+        s.set("ft_cq_after", self.seq.cq_after);
         s.set_opt("cty_path", self.cty_path.as_ref().map(|p| p.display()));
         s.set("alert_dxcc_show", self.alerts.dxcc_show);
         s.set("alert_dxcc_sound", self.alerts.dxcc_sound);
@@ -220,9 +228,10 @@ impl FtPanel {
     }
 
     pub fn set_station(&mut self, call: &str, grid: &str, log: PathBuf) {
-        let max = self.seq.max_repeats;
+        let (max, cq) = (self.seq.max_repeats, self.seq.cq_after);
         self.seq = Sequencer::new(call, grid);
         self.seq.max_repeats = max;
+        self.seq.cq_after = cq;
         self.worked = Worked::load(&log);
         self.log_path = log;
         self.count_entities();
@@ -329,6 +338,7 @@ impl FtPanel {
             && self.acked != Some(id)
         {
             self.acked = Some(id);
+            self.late = false;
             if let Some(sc) = self.scheduled.take().filter(|s| s.id == id) {
                 self.last_tx_slot = Some(sc.slot);
                 self.line(format!("{} TX      {}", hms(sc.slot * p.slot_s as u64), sc.text), TX());
@@ -369,6 +379,7 @@ impl FtPanel {
                     }
                     self.line(format!("LOG {} {} {} {}/{}", c.call, c.grid.clone().unwrap_or_default(), p.name, c.rst_sent, c.rst_rcvd), GOOD());
                     self.status = format!("{} {}", t("Logged", "Loglandı:"), c.call);
+                    self.logged.push(c);
                 }
                 Err(err) => self.status = format!("{}: {err}", t("Log not written", "Log yazılamadı")),
             }
@@ -376,6 +387,7 @@ impl FtPanel {
         // The next transmission.
         let want = self.enabled && armed && !self.seq.my_call.is_empty() && !self.seq.done;
         if !want {
+            self.late = false;
             if self.scheduled.take().is_some() {
                 e.digital.lock().unwrap().job = None;
             }
@@ -391,7 +403,13 @@ impl FtPanel {
         let (whole, max_late) = if std::ptr::eq(p, &FT8) { (1.0, 4.5) } else { (0.5, 1.8) };
         let odd = |n: u64| n % 2 == 1;
         let mut target = cur;
-        if !(odd(cur) == self.seq.tx_odd && into < 0.5 + max_late - 0.2 && self.last_tx_slot != Some(cur)) {
+        let own = odd(cur) == self.seq.tx_odd && self.last_tx_slot != Some(cur);
+        if !(own && into < 0.5 + max_late - 0.2) {
+            // Too late in our own slot for the start to be decoded: noted for the display
+            // (unless that slot already had its transmission).
+            if own && self.scheduled.as_ref().is_none_or(|s| s.slot != cur) {
+                self.late = true;
+            }
             target = cur + 1;
             if odd(target) != self.seq.tx_odd {
                 target += 1;
@@ -399,6 +417,9 @@ impl FtPanel {
             if self.last_tx_slot == Some(target) {
                 target += 2;
             }
+        }
+        if target == cur {
+            self.late = false;
         }
         let text = self.seq.message(self.seq.next);
         if self.scheduled.as_ref().is_some_and(|s| s.slot == target && s.text == text) {
@@ -481,6 +502,14 @@ impl FtPanel {
         });
         let worker = if std::ptr::eq(p, &FT8) { &e.ft8 } else { &e.ft4 };
         let messages = worker.messages();
+        if let Some(m) = self.rows(ui, &messages, t("Double click: call this station", "Çift tık: bu istasyonu çağır")) {
+            self.pick(&m, p, true, tr);
+        }
+    }
+
+    /// Decoded messages in the colours of what they are, newest at the bottom; returns
+    /// the one double clicked.
+    pub fn rows(&self, ui: &mut egui::Ui, messages: &[Ft8Message], tip: &str) -> Option<Ft8Message> {
         let shown = &messages[messages.len().saturating_sub(SHOWN)..];
         let mut picked = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
@@ -494,10 +523,16 @@ impl FtPanel {
                 last_slot = Some(m.slot);
                 let (bg, fg) = self.colors(&m.text);
                 let mut text = format!("{} {:+3.0} {:+4.1} {:4.0}  {}", hms(m.slot), m.snr_db, m.dt_s, m.audio_hz, m.text);
-                if let (Parsed::Cq { from, .. }, Some(c)) = (parse(&m.text), &self.cty)
-                    && let Some(entity) = c.entity(&from)
+                let parsed = parse(&m.text);
+                if let (Parsed::Cq { from, .. }, Some(c)) = (&parsed, &self.cty)
+                    && let Some(entity) = c.entity(from)
                 {
                     text += &format!("   {}", entity.name);
+                }
+                if let Parsed::Cq { grid: Some(g), .. } | Parsed::Directed { payload: Payload::Grid(g), .. } = &parsed
+                    && let Some(d) = qo_all::geo::distance_km(&self.seq.my_grid, g)
+                {
+                    text += &format!("  {d:.0} km");
                 }
                 let frame = egui::Frame::new().fill(bg.unwrap_or(Color32::TRANSPARENT)).corner_radius(CornerRadius::same(3)).inner_margin(egui::Margin::symmetric(4, 1));
                 let r = frame
@@ -510,21 +545,27 @@ impl FtPanel {
                 if r.double_clicked() {
                     picked = Some(m.clone());
                 }
-                r.on_hover_text(t("Double click: call this station", "Çift tık: bu istasyonu çağır"));
+                r.on_hover_text(tip);
             }
         });
-        if let Some(m) = picked {
-            if self.seq.my_call.is_empty() {
-                self.status = t("Enter your call sign in the settings first", "Önce Ayarlar'dan çağrı işaretinizi girin").into();
-                return;
-            }
-            let odd = ((m.slot as f64 / p.slot_s).round() as u64) % 2 == 1;
-            let h = Heard { text: m.text.clone(), snr: m.snr_db.round() as i32, odd };
-            if self.seq.pick(&h, now_utc() as u64) {
-                self.enabled = true;
-                self.last_tx_slot = None;
-                self.status = format!("{} {}", t("Calling", "Çağrılıyor:"), self.seq.dx.as_ref().map_or("", |d| d.call.as_str()));
-            }
+        picked
+    }
+
+    /// Takes the station of a message as the partner; with `call` it is called at once,
+    /// otherwise the operator enables Tx.
+    pub fn pick(&mut self, m: &Ft8Message, p: &'static Protocol, call: bool, tr: bool) {
+        let t = |en: &'static str, tr_: &'static str| if tr { tr_ } else { en };
+        if self.seq.my_call.is_empty() {
+            self.status = t("Enter your call sign in the settings first", "Önce Ayarlar'dan çağrı işaretinizi girin").into();
+            return;
+        }
+        let odd = ((m.slot as f64 / p.slot_s).round() as u64) % 2 == 1;
+        let h = Heard { text: m.text.clone(), snr: m.snr_db.round() as i32, odd };
+        if self.seq.pick(&h, now_utc() as u64) {
+            self.enabled = call;
+            self.last_tx_slot = None;
+            let what = if call { t("Calling", "Çağrılıyor:") } else { t("Picked, enable Tx to call:", "Seçildi, çağırmak için Tx'i açın:") };
+            self.status = format!("{what} {}", self.seq.dx.as_ref().map_or("", |d| d.call.as_str()));
         }
     }
 
@@ -582,6 +623,11 @@ impl FtPanel {
             ui.checkbox(&mut self.auto_seq, t("Auto seq", "Oto sıra"));
             ui.checkbox(&mut self.cq_odd, t("CQ in 2nd slot", "CQ 2. dilimde"))
                 .on_hover_text(t("Odd slots (WSJT-X: Tx even/1st off)", "Tek dilimler (WSJT-X: Tx even/1st kapalı)"));
+            ui.label(RichText::new(t("CQ after", "QSO sonrası CQ")).size(11.0).color(MUTED())).on_hover_text(t(
+                "After a contact that came from your CQ: CQ this many times more, then stop (0: stop at once)",
+                "Kendi CQ'nuzdan gelen bir QSO bitince bu kadar CQ daha, sonra dur (0: hemen dur)",
+            ));
+            ui.add(egui::DragValue::new(&mut self.seq.cq_after).range(0..=20));
             ui.label(RichText::new("Tx").size(11.0).color(MUTED()));
             let max = 2_700.0 - signal_width(p);
             ui.add(egui::DragValue::new(&mut self.audio_hz).speed(5.0).range(300.0..=max).suffix(" Hz"));
@@ -606,12 +652,24 @@ impl FtPanel {
             self.seq.done = false;
             if step == Step::Tx6 {
                 self.seq.tx_odd = self.cq_odd;
+                self.seq.choose_cq();
             }
         }
         ui.add_space(2.0);
         let now = now_utc();
         let state = match (&self.scheduled, armed, self.enabled) {
             (_, false, true) => t("Switch TX on (right) to transmit", "Yayın için sağdaki TX'i açın").to_string(),
+            (Some(s), _, _) if s.start_utc > now && self.late => format!(
+                "{} {:?} · {:.0} s · {}",
+                t("Next", "Sıradaki"),
+                s.step,
+                s.start_utc - now,
+                if std::ptr::eq(p, &FT8) {
+                    t("too late for this slot (first 4.8 s)", "bu dilime geç kalındı (ilk 4,8 sn)")
+                } else {
+                    t("too late for this slot (first 2.1 s)", "bu dilime geç kalındı (ilk 2,1 sn)")
+                }
+            ),
             (Some(s), _, _) if s.start_utc > now => format!("{} {:?} · {:.0} s", t("Next", "Sıradaki"), s.step, s.start_utc - now),
             (Some(s), _, _) => format!("{} {:?}", t("Starting", "Başlıyor"), s.step),
             (None, _, true) if self.seq.done => t("Sequence finished", "Sıra bitti").to_string(),

@@ -1,6 +1,6 @@
 //! Look of the QO-ALL window: colours, theme and small widgets.
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
 
 /// Two palettes: night (deep navy, amber receiving, red transmitting) and paper (warm
 /// cream, browns, the same roles in deeper tones). The one in use is chosen at run time.
@@ -183,14 +183,19 @@ fn vfo_digits(hz: f64) -> Vec<(char, Option<f64>)> {
 
 /// Big frequency display tunable digit by digit: the mouse wheel over a digit changes it
 /// by that digit's place; clicking its upper half increases it, the lower half decreases
-/// it. Returns the change (Hz).
+/// it. The digits above the kHz, which hardly change on the transponder, are fainter.
+/// Returns the change (Hz).
 pub fn vfo(ui: &mut egui::Ui, hz: f64, size: f32, color: Color32) -> f64 {
     let font = FontId::monospace(size);
     let mut delta = 0.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
+        let mut tone = color.gamma_multiply(0.55);
         for (c, step) in vfo_digits(hz) {
-            let galley = ui.painter().layout_no_wrap(c.to_string(), font.clone(), color);
+            if step.is_some_and(|s| s < 1e6) {
+                tone = color;
+            }
+            let galley = ui.painter().layout_no_wrap(c.to_string(), font.clone(), tone);
             let sense = if step.is_some() { Sense::click() } else { Sense::hover() };
             let (rect, response) = ui.allocate_exact_size(galley.size(), sense);
             if let (Some(step), true) = (step, response.hovered()) {
@@ -201,7 +206,7 @@ pub fn vfo(ui: &mut egui::Ui, hz: f64, size: f32, color: Color32) -> f64 {
                     delta += if pos.y < rect.center().y { step } else { -step };
                 }
             }
-            ui.painter().galley(rect.min, galley, color);
+            ui.painter().galley(rect.min, galley, tone);
         }
     });
     delta
@@ -243,6 +248,30 @@ pub fn level_bar(ui: &mut egui::Ui, width: f32, value: f32, range: (f32, f32), c
         let x = rect.left() + rect.width() * t(m);
         p.line_segment([pos2(x, rect.top() - 3.0), pos2(x, rect.bottom() + 3.0)], Stroke::new(2.0, TX()));
     }
+}
+
+/// One line of a small meter: its name, a bar for `value` in `range` with the colour of
+/// the zone it is in (`warn` and `bad` are where amber and red start) and the reading.
+pub fn meter_row(ui: &mut egui::Ui, width: f32, name: &str, reading: &str, value: f32, range: (f32, f32), warn: f32, bad: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 17.0), Sense::hover());
+    let p = ui.painter();
+    let font = FontId::monospace(11.0);
+    p.text(rect.left_center(), Align2::LEFT_CENTER, name, font.clone(), MUTED());
+    p.text(rect.right_center(), Align2::RIGHT_CENTER, reading, font, TEXT());
+    let bar = Rect::from_min_max(pos2(rect.left() + 40.0, rect.center().y - 3.5), pos2(rect.right() - 62.0, rect.center().y + 3.5));
+    p.rect_filled(bar, CornerRadius::same(3), RAISED());
+    let x = |v: f32| bar.left() + bar.width() * ((v - range.0) / (range.1 - range.0)).clamp(0.0, 1.0);
+    // Each zone in its colour up to the value, as on a row of LEDs.
+    for (from, to, color) in [(range.0, warn, GOOD()), (warn, bad, TX()), (bad, range.1, ALERT())] {
+        let to = to.min(value);
+        if to > from {
+            p.rect_filled(Rect::from_min_max(pos2(x(from), bar.top()), pos2(x(to), bar.bottom())), CornerRadius::same(2), color);
+        }
+    }
+    for v in [warn, bad] {
+        p.line_segment([pos2(x(v), bar.top() - 2.0), pos2(x(v), bar.bottom() + 2.0)], Stroke::new(1.0, DIM()));
+    }
+    response
 }
 
 fn rgb(hex: u32) -> Color32 {
@@ -430,19 +459,38 @@ pub fn link_button(ui: &mut egui::Ui, linked: bool, tip: &str) -> bool {
     response.on_hover_text(tip).clicked()
 }
 
-/// The round PTT button; returns true when clicked.
-pub fn ptt_button(ui: &mut egui::Ui, on: bool, enabled: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::click());
+/// The round PTT button; returns true when clicked. While transmitting, the ring around it
+/// is the time left before the time-out timer (`left`, 1 to 0), red at its end.
+pub fn ptt_button(ui: &mut egui::Ui, on: bool, enabled: bool, left: Option<f32>) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(76.0, 76.0), Sense::click());
     let p = ui.painter();
     let c = rect.center();
     let color = if enabled { ALERT() } else { DIM() };
+    let r = 34.0;
+    let inner = if left.is_some() { r - 5.0 } else { r };
     if on {
-        p.circle_filled(c, 34.0, ALERT().gamma_multiply(0.85));
+        p.circle_filled(c, inner, ALERT().gamma_multiply(0.85));
     } else if response.hovered() && enabled {
-        p.circle_filled(c, 34.0, ALERT().gamma_multiply(0.15));
+        p.circle_filled(c, r, ALERT().gamma_multiply(0.15));
     }
-    p.circle_stroke(c, 34.0, Stroke::new(2.0, color));
-    p.text(c, egui::Align2::CENTER_CENTER, "PTT", FontId::proportional(17.0), if on { BG() } else { color });
+    match left {
+        Some(left) => {
+            let left = left.clamp(0.0, 1.0);
+            p.circle_stroke(c, r, Stroke::new(4.0, RAISED()));
+            // Clockwise from the top; what is used up goes first.
+            let n = 72;
+            let from = 1.0 - left;
+            let points = (0..=n).map(|k| {
+                let a = (from + left * k as f32 / n as f32) * std::f32::consts::TAU;
+                c + r * vec2(a.sin(), -a.cos())
+            });
+            p.add(egui::Shape::line(points.collect(), Stroke::new(4.0, if left < 0.15 { ALERT() } else { TX() })));
+        }
+        None => {
+            p.circle_stroke(c, r, Stroke::new(2.0, color));
+        }
+    }
+    p.text(c, Align2::CENTER_CENTER, "PTT", FontId::proportional(17.0), if on { BG() } else { color });
     response.clicked()
 }
 

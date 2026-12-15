@@ -139,6 +139,12 @@ pub struct Sequencer {
     pub max_repeats: u32,
     /// Nothing more to send (contact over, or given up).
     pub done: bool,
+    /// CQ calls after a contact that came from our CQ (0: stop at once).
+    pub cq_after: u32,
+    /// Calling CQ ourselves (not answering someone's), and the CQs left to send after a
+    /// contact (None: without end).
+    calling_cq: bool,
+    pub cq_left: Option<u32>,
     logged: bool,
     finished: Option<Finished>,
 }
@@ -154,6 +160,9 @@ impl Sequencer {
             repeats: 0,
             max_repeats: 6,
             done: true,
+            cq_after: 3,
+            calling_cq: false,
+            cq_left: None,
             logged: false,
             finished: None,
         }
@@ -204,6 +213,8 @@ impl Sequencer {
         self.repeats = 0;
         self.done = false;
         self.logged = false;
+        self.calling_cq = false;
+        self.cq_left = None;
     }
 
     /// Calling CQ in even (first) or odd slots.
@@ -214,6 +225,8 @@ impl Sequencer {
         self.repeats = 0;
         self.done = false;
         self.logged = false;
+        self.calling_cq = true;
+        self.cq_left = None;
     }
 
     /// The operator picked a decode (double click): answer a CQ, take up a message to
@@ -249,7 +262,8 @@ impl Sequencer {
             // a new caller is taken up; the same partner again goes on with the old one.
             let mut partner = self.dx.as_ref().map(|d| d.call.clone());
             if partner.as_deref().is_some_and(|p| p != from) {
-                if !(self.done && self.logged) {
+                // (Calling CQ again after a contact counts as finished.)
+                if !(self.logged && (self.done || self.cq_left.is_some())) {
                     continue;
                 }
                 self.dx = None;
@@ -291,6 +305,7 @@ impl Sequencer {
             };
             if !bye {
                 self.done = false;
+                self.cq_left = None;
             }
             self.tx_odd = !h.odd;
             if self.next != before {
@@ -307,14 +322,34 @@ impl Sequencer {
             Step::Tx4 | Step::Tx5 => {
                 self.complete(now);
                 self.done = true;
+                // A contact from our CQ: CQ a few times more, in the same slots.
+                if self.calling_cq && self.cq_after > 0 {
+                    self.next = Step::Tx6;
+                    self.done = false;
+                    self.repeats = 0;
+                    self.cq_left = Some(self.cq_after);
+                }
             }
-            Step::Tx6 => {}
+            Step::Tx6 => {
+                if let Some(left) = self.cq_left.as_mut() {
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        self.done = true;
+                    }
+                }
+            }
             _ => {
                 if self.repeats >= self.max_repeats {
                     self.done = true;
                 }
             }
         }
+    }
+
+    /// The operator chose the CQ message: called without end, as with the CQ key.
+    pub fn choose_cq(&mut self) {
+        self.calling_cq = true;
+        self.cq_left = None;
     }
 
     pub fn halt(&mut self) {
@@ -345,6 +380,50 @@ mod tests {
 
     fn heard(text: &str, snr: i32, odd: bool) -> Heard {
         Heard { text: text.into(), snr, odd }
+    }
+
+    #[test]
+    fn cq_again_after_a_contact() {
+        let mut s = Sequencer::new("TA4SO", "KM47");
+        s.call_cq(false);
+        s.sent(0);
+        let h = |text: &str| Heard { text: text.into(), snr: -5, odd: true };
+        s.heard(&[h("TA4SO DL1ABC JO62")], 15);
+        assert_eq!(s.next, Step::Tx2);
+        s.sent(30);
+        s.heard(&[h("TA4SO DL1ABC R-07")], 45);
+        assert_eq!(s.next, Step::Tx4);
+        s.sent(60);
+        assert!(s.take_finished().is_some());
+        // Three CQs, then it stops.
+        assert_eq!((s.next, s.done, s.cq_left), (Step::Tx6, false, Some(3)));
+        s.heard(&[h("TA4SO DL1ABC 73")], 75);
+        assert_eq!((s.next, s.done), (Step::Tx6, false));
+        s.sent(90);
+        s.sent(120);
+        assert!(!s.done);
+        s.sent(150);
+        assert!(s.done);
+        // A caller meanwhile is answered.
+        let mut s2 = s.clone();
+        s2.cq_left = Some(1);
+        s2.done = false;
+        s2.heard(&[h("TA4SO G4ABC IO91")], 165);
+        assert_eq!((s2.dx.as_ref().map(|d| d.call.as_str()), s2.next, s2.cq_left), (Some("G4ABC"), Step::Tx2, None));
+        // They did not get our RR73: it goes again, then the CQs.
+        let mut s3 = Sequencer::new("TA4SO", "KM47");
+        s3.call_cq(false);
+        s3.heard(&[h("TA4SO DL1ABC R-07")], 15);
+        s3.sent(30);
+        s3.heard(&[h("TA4SO DL1ABC R-07")], 45);
+        assert_eq!((s3.next, s3.cq_left), (Step::Tx4, None));
+        // Answering someone's CQ: nothing after the contact.
+        let mut s4 = Sequencer::new("TA4SO", "KM47");
+        s4.pick(&h("CQ DL1ABC JO62"), 0);
+        s4.heard(&[h("TA4SO DL1ABC -07")], 15);
+        s4.heard(&[h("TA4SO DL1ABC RR73")], 45);
+        s4.sent(60);
+        assert!(s4.done);
     }
 
     #[test]
@@ -389,6 +468,8 @@ mod tests {
     #[test]
     fn calling_cq_to_the_log() {
         let mut s = Sequencer::new("TA4SO", "KM46");
+        // Stopping at once after the contact (no CQ after).
+        s.cq_after = 0;
         s.call_cq(false);
         assert_eq!(s.message(Step::Tx6), "CQ TA4SO KM46");
         s.sent(0);

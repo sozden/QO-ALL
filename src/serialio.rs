@@ -227,7 +227,7 @@ impl Lines {
                 let tx = *s.tx.lock().unwrap();
                 let on = tx.armed && tx.cw && !tx.digital;
                 let mut k = s.keyer.lock().unwrap();
-                (k.ext_straight, k.ext_dit, k.ext_dah) = (on && key.0, on && key.1, on && key.2);
+                k.set_external(on && key.0, on && key.1, on && key.2);
             }
             *state.lock().unwrap() = LineState { ptt, key };
             thread::sleep(POLL);
@@ -235,7 +235,7 @@ impl Lines {
         self.set_ptt(false);
         if let Some(s) = station.lock().unwrap().as_ref() {
             let mut k = s.keyer.lock().unwrap();
-            (k.ext_straight, k.ext_dit, k.ext_dah) = (false, false, false);
+            k.set_external(false, false, false);
         }
     }
 }

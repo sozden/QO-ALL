@@ -193,12 +193,33 @@ impl Keyer {
 
     /// Whether anything is keyed or about to be.
     pub fn busy(&self) -> bool {
-        self.straight_in() || self.dit_in() || self.dah_in() || !self.text.is_empty() || self.el_on + self.el_gap > 0 || self.env > 0.0
+        self.straight_in() || self.dit_in() || self.dah_in() || self.sending() || self.dit_mem || self.dah_mem || self.env > 0.0
     }
 
-    /// Whether the key is down now (for the sidetone).
-    pub fn key_down(&self) -> bool {
-        self.env > 0.5
+    /// Whether text or a paddle element is going out.
+    fn sending(&self) -> bool {
+        !self.text.is_empty() || self.el_on + self.el_gap > 0
+    }
+
+    /// The window's keys.
+    pub fn set_window(&mut self, straight: bool, dit: bool, dah: bool) {
+        self.press(dit && !self.dit, dah && !self.dah);
+        (self.straight, self.dit, self.dah) = (straight, dit, dah);
+    }
+
+    /// A key or paddle on a serial port.
+    pub fn set_external(&mut self, straight: bool, dit: bool, dah: bool) {
+        self.press(dit && !self.ext_dit, dah && !self.ext_dah);
+        (self.ext_straight, self.ext_dit, self.ext_dah) = (straight, dit, dah);
+    }
+
+    /// A paddle touched while nothing is being sent is remembered, so a short touch is
+    /// not lost while the transmitter switches on.
+    fn press(&mut self, dit: bool, dah: bool) {
+        if !self.sending() {
+            self.dit_mem |= dit;
+            self.dah_mem |= dah;
+        }
     }
 
     fn straight_in(&self) -> bool {
@@ -361,6 +382,20 @@ mod tests {
         k.render((RATE * 0.4) as usize, 1.0, &mut a);
         let m: Vec<f64> = marks(&a, unit).iter().map(|v| v.round()).collect();
         assert!(m.windows(2).all(|w| w[0] != w[1]), "alternating: {m:?}");
+        assert!(!k.busy());
+    }
+
+    #[test]
+    fn a_short_touch_of_the_paddle_is_one_element() {
+        let mut k = Keyer::new(RATE, 20.0);
+        let unit = k.unit();
+        // Touched and let go before the keyer runs.
+        k.set_external(false, true, false);
+        k.set_external(false, false, false);
+        assert!(k.busy());
+        let mut a = Vec::new();
+        k.render(unit * 6, 1.0, &mut a);
+        assert_eq!(marks(&a, unit).len(), 1);
         assert!(!k.busy());
     }
 

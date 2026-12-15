@@ -7,10 +7,11 @@ use eframe::egui::{self, Align2, Color32, ColorImage, CornerRadius, FontId, Rect
 
 use qo_all::bandplan::{self, Refusal};
 use qo_all::beacon::BeaconStatus;
-use qo_all::demod::Mode;
+use qo_all::demod::{AgcSpeed, Mode};
 use qo_all::engine::{DeviceChoice, Engine, Event, StationConfig, TxSettings};
-use qo_all::ft8::worker::Ft8Message;
 use qo_all::iio;
+use qo_all::rigctl::{self, RigCommand, RigState, Rigctl};
+use qo_all::{adif, geo, voice, wsjtx};
 use qo_all::listen::ListenSettings;
 use qo_all::source::{FRAME_POINTS, Frame, View};
 use qo_all::ft8::{FT4, FT8, Protocol};
@@ -29,6 +30,12 @@ const FULL_VIEW: (f64, f64) = (10_489.490e6, 10_490.010e6);
 /// Zoom spans (Hz); None shows the whole transponder.
 const ZOOMS: [Option<f64>; 3] = [None, Some(60e3), Some(12e3)];
 const WATERFALL_ROWS: usize = 300;
+/// Levels from the noise to the brightest colour of the waterfall (dB): less of them shows
+/// weak signals stronger.
+const WF_SPAN: f32 = 45.0;
+const WF_SPANS: (f32, f32) = (15.0, 70.0);
+/// How fast the peak trace falls (dB/s).
+const PEAK_FALL: f32 = 2.5;
 /// FT8 and FT4 dial on QO-100 (downlink, Hz).
 const FT_DIAL_HZ: f64 = 10_489.540e6;
 /// Sample rate for radios on Ethernet: a Pluto there takes only about 5 MB/s, and the
@@ -37,6 +44,8 @@ const FT_DIAL_HZ: f64 = 10_489.540e6;
 const LOW_RATE: f64 = 0.6e6;
 /// Modes offered: SSB on QO-100 is USB only.
 const MODES: [Mode; 2] = [Mode::Usb, Mode::Cw];
+/// Stronger than the middle beacon by more than this (dB) is told.
+const OVER_BEACON_DB: f32 = 1.0;
 /// Largest transmit attenuation offered on the slider (dB).
 const MAX_ATTENUATION: f64 = 60.0;
 
@@ -45,6 +54,39 @@ enum Lang {
     En,
     Tr,
 }
+
+/// The receiver's sound while transmitting.
+#[derive(Clone, Copy, PartialEq)]
+enum OnTx {
+    Full,
+    Low,
+    Mute,
+}
+
+impl OnTx {
+    const ALL: [OnTx; 3] = [OnTx::Full, OnTx::Low, OnTx::Mute];
+
+    fn name(self) -> &'static str {
+        match self {
+            OnTx::Full => "full",
+            OnTx::Low => "low",
+            OnTx::Mute => "mute",
+        }
+    }
+
+    /// Factor on the received audio (low: 15 dB down).
+    fn gain(self) -> f32 {
+        match self {
+            OnTx::Full => 1.0,
+            OnTx::Low => 0.178,
+            OnTx::Mute => 0.0,
+        }
+    }
+}
+
+/// Receive filter widths offered (Hz).
+const SSB_WIDTHS: [f64; 6] = [1_500.0, 1_800.0, 2_100.0, 2_400.0, 2_700.0, 3_000.0];
+const CW_WIDTHS: [f64; 6] = [100.0, 200.0, 300.0, 500.0, 800.0, 1_200.0];
 
 #[derive(Clone, Copy, PartialEq)]
 enum DecoderTab {
@@ -78,6 +120,16 @@ impl RadioKind {
 /// The allowed sample rate nearest to `rate`.
 fn fit_rate(device: &DeviceChoice, rate: f64) -> f64 {
     device.rates().iter().copied().min_by(|a, b| (a - rate).abs().total_cmp(&(b - rate).abs())).unwrap_or(rate)
+}
+
+/// The filter width offered nearest to `width`.
+fn fit_width(widths: &[f64], width: f64) -> f64 {
+    widths.iter().copied().min_by(|a, b| (a - width).abs().total_cmp(&(b - width).abs())).unwrap_or(width)
+}
+
+/// Colour of a level `db` over the noise floor with `span` dB up to the brightest.
+fn waterfall_color(db: f32, span: f32) -> Color32 {
+    if db.is_nan() { DEEP() } else { ui::colormap((db - 3.0) / span) }
 }
 
 pub struct App {
@@ -143,6 +195,31 @@ pub struct App {
     volume: f32,
     /// Speaker off without losing the volume set.
     muted: bool,
+    /// Receive filter widths (Hz), AGC, and the receiver's sound while transmitting.
+    ssb_width: f64,
+    cw_width: f64,
+    agc: AgcSpeed,
+    /// Automatic notch (SSB).
+    notch: bool,
+    on_tx: OnTx,
+    /// What the last strength reading was taken with: attenuation, drive, gain, mode.
+    power_set: (f64, f32, f32, bool, Mode, bool),
+    /// Recorded voice messages, and the one being recorded.
+    clips: [Option<std::sync::Arc<Vec<f32>>>; voice::SLOTS],
+    recording: Option<usize>,
+    /// Other programs: rigctld and WSJT-X's UDP messages (port, when on), why one could
+    /// not start, and what they asked for (keying, the mode's name they use).
+    rig_port: u16,
+    rig_on: bool,
+    rig: Option<Rigctl>,
+    udp_port: u16,
+    udp_on: bool,
+    udp: Option<wsjtx::Link>,
+    link_errors: [Option<String>; 2],
+    rig_ptt: bool,
+    rig_packet: bool,
+    /// Slots of FT8 and FT4 already sent to the other programs.
+    udp_slots: [Option<u64>; 2],
 
     zoom: usize,
     /// Centre of the zoomed view (downlink, Hz).
@@ -151,6 +228,14 @@ pub struct App {
     line: Vec<f32>,
     line_band: (f64, f64),
     floor: f32,
+    /// Peak trace over the line, when it was last moved, and whether it is shown.
+    peaks: Vec<f32>,
+    peaks_at: std::time::Instant,
+    peak_hold: bool,
+    /// The waterfall's levels over the noise floor (NaN: nothing yet), its span and the
+    /// picture made of them.
+    waterfall_db: Vec<f32>,
+    wf_span: f32,
     waterfall: ColorImage,
     waterfall_tex: Option<TextureHandle>,
     logo: TextureHandle,
@@ -277,11 +362,34 @@ impl App {
             time_out_s: s.get("time_out_s").unwrap_or(180),
             volume: s.get("volume").unwrap_or(0.4),
             muted: s.get("muted").unwrap_or(false),
+            ssb_width: fit_width(&SSB_WIDTHS, s.get("ssb_width_hz").unwrap_or(Mode::Usb.default_bandwidth())),
+            cw_width: fit_width(&CW_WIDTHS, s.get("cw_width_hz").unwrap_or(Mode::Cw.default_bandwidth())),
+            agc: s.text("agc").and_then(|a| AgcSpeed::from_name(&a)).unwrap_or_default(),
+            notch: s.get("notch").unwrap_or(false),
+            power_set: (f64::NAN, 0.0, 0.0, false, mode, false),
+            clips: std::array::from_fn(|i| voice::path(i).and_then(|p| voice::load(&p, qo_all::audio::RATE)).map(std::sync::Arc::new)),
+            recording: None,
+            rig_port: s.get("rigctld_port").unwrap_or(rigctl::PORT),
+            rig_on: s.get("rigctld").unwrap_or(false),
+            rig: None,
+            udp_port: s.get("wsjtx_port").unwrap_or(wsjtx::PORT),
+            udp_on: s.get("wsjtx_udp").unwrap_or(false),
+            udp: None,
+            link_errors: [None, None],
+            rig_ptt: false,
+            rig_packet: false,
+            udp_slots: [None, None],
+            on_tx: s.text("rx_on_tx").and_then(|t| OnTx::ALL.into_iter().find(|o| o.name() == t)).unwrap_or(OnTx::Full),
             zoom: s.get("zoom").unwrap_or(0).min(ZOOMS.len() - 1),
             zoom_center: rx_dial,
             line: Vec::new(),
             line_band: FULL_VIEW,
             floor: -100.0,
+            peaks: Vec::new(),
+            peaks_at: std::time::Instant::now(),
+            peak_hold: s.get("peak_hold").unwrap_or(false),
+            waterfall_db: vec![f32::NAN; FRAME_POINTS * WATERFALL_ROWS],
+            wf_span: s.get::<f32>("waterfall_span_db").unwrap_or(WF_SPAN).clamp(WF_SPANS.0, WF_SPANS.1),
             waterfall: ColorImage::new([FRAME_POINTS, WATERFALL_ROWS], vec![DEEP(); FRAME_POINTS * WATERFALL_ROWS]),
             waterfall_tex: None,
             logo,
@@ -350,6 +458,7 @@ impl App {
             rate: 0.0,
             settings: s,
         };
+        app.log.folded = app.settings.get("log_folded").unwrap_or(false);
         // Starting in FT8/FT4: the receiver on the FT dial.
         if app.digital.is_some() && (app.rx_dial - FT_DIAL_HZ).abs() > 3e3 {
             app.rx_dial = FT_DIAL_HZ;
@@ -357,6 +466,7 @@ impl App {
             app.linked = true;
         }
         app.start(&cc.egui_ctx);
+        app.open_links(&cc.egui_ctx);
         app
     }
 
@@ -375,16 +485,17 @@ impl App {
         self.armed = false;
         self.ptt_latched = false;
         self.tune = false;
+        self.rig_ptt = false;
+        self.recording = None;
+        self.udp_slots = [None, None];
+        self.power_set.0 = f64::NAN;
         // The new station's measurements count from one again.
         self.applied_measurement = 0;
         // Nothing of the previous radio stays on screen (a failed connection must not
         // look like a working one).
         self.line.clear();
-        self.waterfall.pixels.fill(DEEP());
-        if let Some(tex) = &mut self.waterfall_tex {
-            tex.set(self.waterfall.clone(), TextureOptions::LINEAR);
-        }
-        let listen = ListenSettings { dial_hz: 0.0, mode: self.mode, bandwidth_hz: self.mode.default_bandwidth(), audio_rate: 48e3, volume: self.volume };
+        self.clear_waterfall();
+        let listen = ListenSettings { dial_hz: 0.0, mode: self.mode, bandwidth_hz: self.rx_width(), agc: self.agc, notch: false, audio_rate: 48e3, volume: self.volume };
         let ctx = ctx.clone();
         let engine = Engine::start(self.config.clone(), listen, TxSettings::default(), self.volume, move || ctx.request_repaint());
         self.serial.attach(Some(engine.serial_station()));
@@ -392,17 +503,38 @@ impl App {
         self.sync();
     }
 
-    /// Switches between the night and the paper theme; the waterfall starts over in the
-    /// new colours.
-    fn set_theme(&mut self, ctx: &egui::Context, paper: bool) {
-        ui::palette::set_light(paper);
-        ui::apply_theme(ctx);
-        self.waterfall.pixels.fill(DEEP());
+    fn clear_waterfall(&mut self) {
+        self.waterfall_db.fill(f32::NAN);
+        self.peaks.clear();
+        self.paint_waterfall();
+    }
+
+    /// The whole waterfall in the colours and the contrast of now.
+    fn paint_waterfall(&mut self) {
+        for (px, &v) in self.waterfall.pixels.iter_mut().zip(&self.waterfall_db) {
+            *px = waterfall_color(v, self.wf_span);
+        }
         if let Some(tex) = &mut self.waterfall_tex {
             tex.set(self.waterfall.clone(), TextureOptions::LINEAR);
         }
+    }
+
+    /// Switches between the night and the paper theme.
+    fn set_theme(&mut self, ctx: &egui::Context, paper: bool) {
+        ui::palette::set_light(paper);
+        ui::apply_theme(ctx);
+        self.paint_waterfall();
         self.settings.set("theme", if paper { "paper" } else { "night" });
         self.save();
+    }
+
+    /// Width of the receive filter (Hz). In FT8/FT4 the whole segment is listened to.
+    fn rx_width(&self) -> f64 {
+        match self.mode {
+            _ if self.digital.is_some() => self.mode.default_bandwidth(),
+            Mode::Cw => self.cw_width,
+            _ => self.ssb_width,
+        }
     }
 
     /// The volume the speaker plays at.
@@ -431,7 +563,7 @@ impl App {
             return None;
         }
         let (lo, hi) = self.line_band;
-        let (pa, pb) = self.mode.passband(self.mode.default_bandwidth());
+        let (pa, pb) = self.mode.passband(self.rx_width());
         let listen = self.rx_listen();
         let index = |hz: f64| (((hz - lo) / (hi - lo)) * n as f64).floor();
         let (a, b) = (index(listen + pa), index(listen + pb));
@@ -512,7 +644,9 @@ impl App {
         e.listener.update(|l| {
             l.dial_hz = to_if(self.rx_listen());
             l.mode = self.mode;
-            l.bandwidth_hz = self.mode.default_bandwidth();
+            l.bandwidth_hz = self.rx_width();
+            l.agc = self.agc;
+            l.notch = self.notch && self.digital.is_none() && self.mode != Mode::Cw;
             l.volume = self.speaker_volume();
         });
         e.volume.set(self.speaker_volume());
@@ -523,6 +657,7 @@ impl App {
             tx.attenuation_db = self.attenuation;
             tx.mic_gain_db = self.mic_gain_db;
             tx.compress = self.compress;
+            tx.duck = self.on_tx.gain();
             tx.vox = self.vox;
             // CW transmission comes in a later version.
             tx.armed = self.armed;
@@ -549,6 +684,13 @@ impl App {
         // In CW the modulator's carrier sits the tone's pitch below the dial.
         let carrier = self.tx_signal() - if self.mode == Mode::Cw && self.digital.is_none() { qo_all::keyer::TONE_HZ } else { 0.0 };
         e.selfcheck.set_expected(Some(to_if(carrier)));
+        e.selfcheck.set_beacon(e.correction().map(|_| to_if(bandplan::BEACONS_HZ[1])));
+        // Another power, or another mode: its strength is not what was measured.
+        let power = (self.attenuation, self.drive, self.mic_gain_db, self.compress, self.mode, self.digital.is_some());
+        if power != self.power_set {
+            self.power_set = power;
+            e.selfcheck.power_changed();
+        }
         e.keyer.lock().unwrap().wpm = self.cw_wpm;
         let ft4 = self.ft4_on || self.digital.is_some_and(|p| std::ptr::eq(p, &FT4));
         e.ft4.set_dial(ft4.then(|| to_if(ft_dial)));
@@ -618,8 +760,17 @@ impl App {
             }
         } else {
             self.line = f.db.clone();
+            self.peaks.clear();
         }
         self.line_band = band;
+        let fall = PEAK_FALL * self.peaks_at.elapsed().as_secs_f32();
+        self.peaks_at = std::time::Instant::now();
+        if self.peaks.len() != n {
+            self.peaks = self.line.clone();
+        }
+        for (p, &v) in self.peaks.iter_mut().zip(&self.line) {
+            *p = (*p - fall).max(v);
+        }
         let mut sorted = f.db.clone();
         sorted.sort_by(f32::total_cmp);
         let floor = sorted[n / 5];
@@ -628,10 +779,11 @@ impl App {
         // Waterfall: scroll down one row and write the new row at the top.
         let w = FRAME_POINTS;
         self.waterfall.pixels.copy_within(0..w * (WATERFALL_ROWS - 1), w);
-        let lo = self.floor + 3.0;
-        for (x, px) in self.waterfall.pixels[..w].iter_mut().enumerate() {
-            let v = f.db[(x * n / w).min(n - 1)];
-            *px = ui::colormap((v - lo) / 45.0);
+        self.waterfall_db.copy_within(0..w * (WATERFALL_ROWS - 1), w);
+        for x in 0..w {
+            let v = f.db[(x * n / w).min(n - 1)] - self.floor;
+            self.waterfall_db[x] = v;
+            self.waterfall.pixels[x] = waterfall_color(v, self.wf_span);
         }
         if let Some(tex) = &mut self.waterfall_tex {
             tex.set(self.waterfall.clone(), TextureOptions::LINEAR);
@@ -682,7 +834,19 @@ impl App {
         s.set("drive", self.drive);
         s.set("cw_wpm", self.cw_wpm);
         s.set("muted", self.muted);
+        s.set("ssb_width_hz", self.ssb_width);
+        s.set("cw_width_hz", self.cw_width);
+        s.set("agc", self.agc.name());
+        s.set("notch", self.notch);
+        s.set("rigctld", self.rig_on);
+        s.set("rigctld_port", self.rig_port);
+        s.set("wsjtx_udp", self.udp_on);
+        s.set("wsjtx_port", self.udp_port);
+        s.set("rx_on_tx", self.on_tx.name());
         s.set("zoom", self.zoom);
+        s.set("peak_hold", self.peak_hold);
+        s.set("waterfall_span_db", self.wf_span);
+        s.set("log_folded", self.log.folded);
         s.set("ft4", self.ft4_on);
         s.set("decoder_tab", match self.tab {
             DecoderTab::Ft8 => "FT8",
@@ -701,8 +865,181 @@ impl App {
         if let Some(span) = ZOOMS[self.zoom] {
             if (self.rx_dial - self.zoom_center).abs() > span * 0.4 {
                 self.zoom_center = self.rx_dial;
-                self.waterfall.pixels.fill(DEEP());
+                self.clear_waterfall();
             }
+        }
+    }
+
+    // ---- Other programs -----------------------------------------------------------
+
+    /// Starts or ends the connections for other programs as they are set.
+    fn open_links(&mut self, ctx: &egui::Context) {
+        // The old ones first: they may hold the same port.
+        if !self.rig_on || self.rig.as_ref().is_some_and(|r| r.port != self.rig_port) {
+            self.rig = None;
+            self.rig_ptt = false;
+        }
+        if !self.udp_on || self.udp.as_ref().is_some_and(|u| u.port != self.udp_port) {
+            self.udp = None;
+        }
+        self.link_errors = [None, None];
+        if self.rig_on && self.rig.is_none() {
+            let ctx = ctx.clone();
+            match Rigctl::start(self.rig_port, move || ctx.request_repaint()) {
+                Ok(r) => self.rig = Some(r),
+                Err(e) => self.link_errors[0] = Some(e),
+            }
+        }
+        if self.udp_on && self.udp.is_none() {
+            match wsjtx::Link::open(self.udp_port) {
+                Ok(u) => self.udp = Some(u),
+                Err(e) => self.link_errors[1] = Some(e),
+            }
+        }
+    }
+
+    /// Does what other programs asked for, and tells them how the station is.
+    fn serve_links(&mut self) {
+        let transmitting = self.engine.as_ref().is_some_and(|e| e.tx_status.lock().unwrap().state == TxState::Transmit);
+        let voice = self.digital.is_none() && self.mode != Mode::Cw;
+        if !self.armed || !voice {
+            self.rig_ptt = false;
+        }
+        for c in self.rig.as_ref().map(Rigctl::take).unwrap_or_default() {
+            match c {
+                RigCommand::Rx(hz) => self.tune_rx(hz),
+                RigCommand::Tx(hz) => {
+                    self.linked = false;
+                    self.tx_dial = (hz / 10.0).round() * 10.0;
+                }
+                RigCommand::Split(on) => {
+                    if on && self.linked {
+                        self.tx_dial = self.rx_dial;
+                    }
+                    self.linked = !on;
+                }
+                RigCommand::Mode(name, width) => {
+                    self.rig_packet = name == "PKTUSB";
+                    let mode = if name == "CW" { Mode::Cw } else { Mode::Usb };
+                    // "PKTUSB" is what FT8 and FT4 here are told as: they stay.
+                    if !(self.rig_packet && self.digital.is_some()) {
+                        if self.digital.is_some() {
+                            let dial = self.rx_dial;
+                            self.set_digital(None);
+                            self.tune_rx(dial);
+                        }
+                        self.mode = mode;
+                        match width {
+                            Some(w) if mode == Mode::Cw => self.cw_width = fit_width(&CW_WIDTHS, w),
+                            Some(w) => self.ssb_width = fit_width(&SSB_WIDTHS, w),
+                            None => {}
+                        }
+                    }
+                }
+                RigCommand::Ptt(on) => self.rig_ptt = on && self.armed && voice,
+            }
+        }
+        if let Some(r) = &self.rig {
+            r.publish(RigState {
+                rx_hz: self.rx_dial,
+                tx_hz: self.tx_downlink(),
+                split: !self.linked,
+                mode: match self.mode {
+                    Mode::Cw if self.digital.is_none() => "CW",
+                    _ if self.digital.is_some() || self.rig_packet => "PKTUSB",
+                    _ => "USB",
+                },
+                width_hz: self.rx_width(),
+                ptt: transmitting || self.rig_ptt,
+                can_key: self.armed && voice && matches!(self.tx_capable, Some(Ok(()))),
+                over_s9_db: self.snr - 54.0,
+            });
+        }
+
+        // WSJT-X's messages.
+        let logged: Vec<adif::Record> =
+            self.ft.logged.drain(..).filter_map(|c| adif::Log::parse(&adif::record(&c)).records.pop()).chain(self.log.added.drain(..)).collect();
+        let (Some(mut udp), Some(e)) = (self.udp.take(), self.engine.as_ref()) else { return };
+        for r in &logged {
+            udp.logged(r);
+        }
+        for (i, worker) in [&e.ft8, &e.ft4].into_iter().enumerate() {
+            if let Some(slot) = worker.status().last_slot
+                && self.udp_slots[i] != Some(slot)
+            {
+                self.udp_slots[i] = Some(slot);
+                worker.messages().iter().filter(|m| m.slot == slot).for_each(|m| udp.decode(m));
+            }
+        }
+        let p = self.digital.unwrap_or(&FT8);
+        let dx = self.ft.seq.dx.clone();
+        let on = self.digital.is_some() && self.ft.enabled && self.armed;
+        udp.status(wsjtx::Status {
+            dial_hz: if self.digital.is_some() { self.rx_dial } else { FT_DIAL_HZ },
+            mode: p.name,
+            dx_call: dx.as_ref().map(|d| d.call.clone()).unwrap_or_default(),
+            dx_grid: dx.as_ref().and_then(|d| d.grid.clone()).unwrap_or_default(),
+            report: dx.as_ref().and_then(|d| d.sent).map(qo_all::ft8::qso::format_report).unwrap_or_default(),
+            tx_enabled: on,
+            transmitting: transmitting && self.digital.is_some(),
+            tx_audio_hz: self.ft.audio_hz.round() as u32,
+            my_call: self.ft.seq.my_call.clone(),
+            my_grid: self.ft.seq.my_grid.clone(),
+            slot_s: p.slot_s.round() as u32,
+            tx_message: if on { self.ft.seq.message(self.ft.seq.next) } else { String::new() },
+        });
+        for r in udp.requests() {
+            match r {
+                wsjtx::Request::HaltTx => self.ft.halt(self.engine.as_ref()),
+                wsjtx::Request::Reply { mode, text, audio_hz } => {
+                    let Some(e) = &self.engine else { break };
+                    let (worker, p) = if mode == "FT4" { (&e.ft4, &FT4) } else { (&e.ft8, &FT8) };
+                    let found = worker.messages().into_iter().rev().find(|m| m.text == text && (m.audio_hz - audio_hz as f64).abs() < 2.0);
+                    if let Some(m) = found {
+                        // Called at once only where the operator has TX enabled and is in
+                        // the mode; otherwise the station is just picked.
+                        let call = self.armed && self.digital.is_some_and(|d| std::ptr::eq(d, p));
+                        self.set_digital(Some(p));
+                        self.ft.pick(&m, p, call, self.lang == Lang::Tr);
+                    }
+                }
+            }
+        }
+        self.udp = Some(udp);
+    }
+
+    fn link_settings(&mut self, ui: &mut egui::Ui) {
+        ui::caption(ui, self.t("OTHER PROGRAMS (THIS COMPUTER)", "DİĞER PROGRAMLAR (BU BİLGİSAYAR)"), BLUE());
+        let before = (self.rig_on, self.rig_port, self.udp_on, self.udp_port);
+        let mut done = false;
+        egui::Grid::new("links").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
+            ui.checkbox(&mut self.rig_on, "rigctld (Hamlib)").on_hover_text(self.t(
+                "Loggers and WSJT-X read and set frequency and mode: rig \"Hamlib NET rigctl\", 127.0.0.1 and this port. Frequencies are those of the downlink (10489 MHz). They can key the transmitter only while TX is enabled here.",
+                "Log programları ve WSJT-X frekansı ve modu okur, ayarlar: telsiz \"Hamlib NET rigctl\", adres 127.0.0.1 ve bu port. Frekanslar downlink'tir (10489 MHz). Vericiyi yalnızca burada TX etkinken anahtarlayabilirler.",
+            ));
+            let r = ui.add(egui::DragValue::new(&mut self.rig_port).range(1024..=65535));
+            done |= r.drag_stopped() || r.lost_focus();
+            ui.end_row();
+            let label = self.t("WSJT-X messages (UDP)", "WSJT-X iletileri (UDP)");
+            ui.checkbox(&mut self.udp_on, label).on_hover_text(self.t(
+                "GridTracker, JTAlert and loggers get the decodes and the contacts logged, as from WSJT-X. A station picked there is picked here; it is called only while TX is enabled.",
+                "GridTracker, JTAlert ve log programları çözümleri ve loglanan QSO'ları WSJT-X'ten gelir gibi alır. Orada seçilen istasyon burada da seçilir; yalnızca TX etkinken çağrılır.",
+            ));
+            let r = ui.add(egui::DragValue::new(&mut self.udp_port).range(1024..=65535));
+            done |= r.drag_stopped() || r.lost_focus();
+            ui.end_row();
+        });
+        if (before.0, before.2) != (self.rig_on, self.udp_on) || done {
+            self.open_links(ui.ctx());
+            self.save();
+        }
+        if let Some(r) = &self.rig {
+            let n = r.clients();
+            let text = if n == 0 { self.t("rigctld: waiting for a program", "rigctld: program bekleniyor").to_string() } else { format!("rigctld: {n} {}", self.t("connected", "bağlı")) };
+            ui.label(RichText::new(text).size(11.0).color(if n > 0 { GOOD() } else { DIM() }));
+        }
+        for e in self.link_errors.iter().flatten() {
+            ui.label(RichText::new(e).size(11.0).color(ALERT()));
         }
     }
 
@@ -724,6 +1061,7 @@ impl App {
                 if i < MODES.len() {
                     self.set_digital(None);
                     self.mode = MODES[i];
+                    self.rig_packet = false;
                 } else {
                     let p: &'static Protocol = if i == MODES.len() { &FT8 } else { &FT4 };
                     if !keys[i].1 {
@@ -885,13 +1223,28 @@ impl App {
                         ui.set_width(ui.available_width());
                         // As tall as the receive card with its meter.
                         ui.set_min_height(150.0);
-                        let mode = self.digital.map_or(if self.mode == Mode::Cw { "CW" } else { "USB" }, |p| p.name);
-                        ui::caption(ui, format!("TX · 2.4 GHz · {mode}"), TX());
-                        let change = ui::vfo(ui, down, 34.0, TX());
-                        let how = if self.linked { self.t("LINKED", "BAĞLI").to_string() } else { format!("SHIFT {:+.2} kHz", shift / 1e3) };
-                        let state = if transmitting { self.t(" · ON AIR", " · YAYINDA") } else { "" };
-                        ui.label(RichText::new(format!("UPLINK {:.5} MHz · {how}{state}", uplink / 1e6)).monospace().size(13.0).color(TX().gamma_multiply(0.75)));
-                        change
+                        // Narrower in a small window, so the frequency stays whole.
+                        let levels_w = (ui.available_width() - 282.0).clamp(196.0, 250.0);
+                        ui.horizontal_top(|ui| {
+                            let left = (ui.available_width() - levels_w - 12.0).max(200.0);
+                            let change = ui
+                                .allocate_ui_with_layout(vec2(left, 150.0), column, |ui| {
+                                    let mode = self.digital.map_or(if self.mode == Mode::Cw { "CW" } else { "USB" }, |p| p.name);
+                                    ui::caption(ui, format!("TX · 2.4 GHz · {mode}"), TX());
+                                    let change = ui::vfo(ui, down, 34.0, TX());
+                                    let how = if self.linked { self.t("LINKED", "BAĞLI").to_string() } else { format!("SHIFT {:+.2} kHz", shift / 1e3) };
+                                    let state = if transmitting { self.t(" · ON AIR", " · YAYINDA") } else { "" };
+                                    ui.label(RichText::new(format!("UPLINK {:.5} MHz · {how}{state}", uplink / 1e6)).monospace().size(13.0).color(TX().gamma_multiply(0.75)));
+                                    self.over_beacon_ui(ui);
+                                    change
+                                })
+                                .inner;
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                ui.allocate_ui_with_layout(vec2(levels_w, 150.0), column, |ui| self.tx_levels(ui, levels_w, &status));
+                            });
+                            change
+                        })
+                        .inner
                     })
                 })
                 .inner;
@@ -904,27 +1257,62 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
+            // Closer together where the window is small.
+            let gap = if ui.available_width() < 1200.0 { 0.0 } else { 12.0 };
+            if gap == 0.0 {
+                ui.spacing_mut().item_spacing.x = 4.0;
+            }
             let lock = if self.auto_lock { self.t("Lock: automatic", "Kilit: otomatik") } else { self.t("Lock: manual", "Kilit: elle") };
             if ui::choice(ui, lock, self.auto_lock, BLUE()) {
                 self.auto_lock = !self.auto_lock;
             }
-            ui.add_space(12.0);
+            ui.add_space(gap);
             offset_control(ui, "RIT", &mut self.rit_on, &mut self.rit, RX());
             offset_control(ui, "XIT", &mut self.xit_on, &mut self.xit, TX());
-            ui.add_space(12.0);
+            ui.add_space(gap);
             for (i, label) in ["520 kHz", "60 kHz", "12 kHz"].iter().enumerate() {
                 if ui::choice(ui, label, self.zoom == i, BLUE()) {
                     self.zoom = i;
                     self.zoom_center = self.rx_dial;
-                    self.waterfall.pixels.fill(DEEP());
+                    self.clear_waterfall();
                     self.line.clear();
+                }
+            }
+            ui.add_space(gap);
+            // The receive filter and the AGC.
+            if self.digital.is_none() {
+                let cw = self.mode == Mode::Cw;
+                let widths = if cw { &CW_WIDTHS } else { &SSB_WIDTHS };
+                let label = |w: f64| if cw { format!("{w:.0} Hz") } else { format!("{:.1} kHz", w / 1e3) };
+                ui.label(RichText::new(self.t("Filter", "Filtre")).size(12.0).color(MUTED()));
+                let current = if cw { &mut self.cw_width } else { &mut self.ssb_width };
+                egui::ComboBox::from_id_salt("rx_width").width(74.0).selected_text(RichText::new(label(*current)).size(12.0)).show_ui(ui, |ui| {
+                    for &w in widths {
+                        ui.selectable_value(current, w, label(w));
+                    }
+                });
+            }
+            ui.label(RichText::new("AGC").size(12.0).color(MUTED()));
+            let names = [self.t("Fast", "Hızlı"), self.t("Medium", "Orta"), self.t("Slow", "Yavaş")];
+            let name = |a: AgcSpeed| names[AgcSpeed::ALL.iter().position(|&b| b == a).unwrap_or(1)];
+            egui::ComboBox::from_id_salt("agc").width(64.0).selected_text(RichText::new(name(self.agc)).size(12.0)).show_ui(ui, |ui| {
+                for a in AgcSpeed::ALL {
+                    ui.selectable_value(&mut self.agc, a, name(a));
+                }
+            });
+            if self.digital.is_none() && self.mode != Mode::Cw {
+                let tip = self.t("Automatic notch: takes out steady whistles", "Otomatik çentik: sabit ıslıkları siler");
+                if ui::choice_response(ui, self.t("Notch", "Çentik"), self.notch, RX()).on_hover_text(tip).clicked() {
+                    self.notch = !self.notch;
                 }
             }
             // Sound devices, changed at once (right to left here).
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let default = self.t("System default", "Sistem varsayılanı");
+                // In a small window the names are cut short.
+                let w = ((ui.available_width() - 160.0) / 2.0 - 16.0).clamp(30.0, 190.0);
                 let current = self.config.speaker.clone();
-                let (pick, open) = device_combo(ui, "speaker", &self.speakers, &current, default);
+                let (pick, open) = device_combo(ui, "speaker", w, &self.speakers, &current, default);
                 ui.label(RichText::new(self.t("Speaker", "Hoparlör")).size(12.0).color(MUTED()));
                 if open {
                     self.speakers = qo_all::audio::output_devices();
@@ -938,7 +1326,7 @@ impl App {
                 }
                 ui.add_space(8.0);
                 let current = self.config.microphone.clone();
-                let (pick, open) = device_combo(ui, "mic", &self.mics, &current, default);
+                let (pick, open) = device_combo(ui, "mic", w, &self.mics, &current, default);
                 ui.label(RichText::new(self.t("Microphone", "Mikrofon")).size(12.0).color(MUTED()));
                 if open {
                     self.mics = qo_all::audio::input_devices();
@@ -952,6 +1340,97 @@ impl App {
                 }
             });
         });
+    }
+
+    /// The own signal over the beacon (dB), as measured in the last few minutes.
+    fn over_beacon(&self) -> Option<f32> {
+        self.engine.as_ref()?.selfcheck.power().filter(|p| p.at.elapsed() < Duration::from_secs(300)).map(|p| p.over_beacon_db)
+    }
+
+    /// Stronger than the beacon: said under the transmit frequency, with a button that
+    /// takes the power down by as much.
+    fn over_beacon_ui(&mut self, ui: &mut egui::Ui) {
+        let over = self.over_beacon().unwrap_or(0.0);
+        if over <= OVER_BEACON_DB {
+            return;
+        }
+        let by = over.ceil();
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui::pill(ui, format!("{} +{over:.0} dB", self.t("Over the beacon", "Beacon'dan güçlü")), ALERT(), ALERT_BG());
+            if ui::choice(ui, &if self.lang == Lang::Tr { format!("Gücü {by:.0} dB düşür") } else { format!("Power down {by:.0} dB") }, false, TX()) {
+                self.attenuation = (self.attenuation + by as f64).min(MAX_ATTENUATION);
+            }
+        });
+    }
+
+    /// The transmit display's right half: the levels, the time left, and the receiver's
+    /// side of a transmission (its sound meanwhile, the last one as it came back).
+    fn tx_levels(&mut self, ui: &mut egui::Ui, width: f32, status: &qo_all::engine::TxStatus) {
+        let on = status.state == TxState::Transmit;
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.add_space(2.0);
+        let voice = self.digital.is_none() && self.mode != Mode::Cw;
+        if voice {
+            let db = status.mic_peak_db;
+            let reading = if db < -99.0 { "—".to_string() } else { format!("{db:.0} dBFS") };
+            ui::meter_row(ui, width, self.t("MIC", "MİK"), &reading, db, (-50.0, 0.0), -10.0, -3.0).on_hover_text(self.t(
+                "Microphone peaks after the gain, also while receiving: speak into the amber, keep out of the red",
+                "Kazançtan sonraki mikrofon tepeleri, dinlerken de: konuşurken sarıya gelsin, kırmızıya girmesin",
+            ));
+        } else {
+            let percent = self.drive * 100.0;
+            ui::meter_row(ui, width, "DRIVE", &format!("{percent:.0} %"), percent, (0.0, 100.0), 100.0, 100.0);
+        }
+        let db = |v: f32| if on { format!("{v:.1} dB") } else { "—".to_string() };
+        ui::meter_row(ui, width, "ALC", &db(status.alc_db), status.alc_db, (0.0, 15.0), 5.0, 10.0).on_hover_text(self.t(
+            "How much the limiter holds the peaks down: a few dB are fine, more only distorts",
+            "Sınırlayıcının tepeleri ne kadar bastırdığı: birkaç dB iyi, fazlası yalnızca bozar",
+        ));
+        if voice && self.compress {
+            ui::meter_row(ui, width, self.t("COMP", "KOMP"), &db(status.comp_db), status.comp_db, (0.0, 20.0), 10.0, 15.0)
+                .on_hover_text(self.t("What the compressor takes off the loud parts", "Kompresörün gür yerlerden aldığı"));
+        }
+        let power = self.over_beacon();
+        let reading = power.map_or("—".to_string(), |p| format!("{p:+.0} dB"));
+        ui::meter_row(ui, width, "BCN", &reading, power.unwrap_or(-99.0), (-30.0, 12.0), -3.0, OVER_BEACON_DB).on_hover_text(self.t(
+            "Your own signal on the downlink against the middle beacon (speech peaks to its mean power). On QO-100 nobody should be stronger than the beacon. The first reading comes after about 3 s of speech or tone.",
+            "Downlink'teki kendi sinyaliniz, orta beacon'a göre (konuşma tepeleri, beacon'ın ortalama gücüne karşı). QO-100'de kimse beacon'dan güçlü olmamalı. İlk ölçüm yaklaşık 3 sn konuşma ya da tondan sonra gelir.",
+        ));
+        // The time-out timer, running down.
+        let total = self.time_out_s as f32;
+        let left = status.remaining.filter(|_| on).map(|r| r.as_secs_f32());
+        let used = left.map_or(0.0, |l| total - l);
+        let reading = left.map_or_else(|| format!("{}:{:02}", self.time_out_s / 60, self.time_out_s % 60), |l| format!("{}:{:02}", l as u32 / 60, l as u32 % 60));
+        ui::meter_row(ui, width, self.t("TIME", "SÜRE"), &reading, used, (0.0, total), total * 0.75, total * 0.9)
+            .on_hover_text(self.t("Time left before the time-out timer ends the transmission", "Süre sınırı yayını kesmeden önce kalan süre"));
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = if width < 240.0 { 2.0 } else { 8.0 };
+            ui.label(RichText::new(self.t("RX on TX", "TX'te RX")).size(11.0).color(MUTED())).on_hover_text(self.t(
+                "The receiver's sound while you transmit: your own echo comes a quarter second late",
+                "Yayındayken alıcının sesi: kendi ekonuz çeyrek saniye geç gelir",
+            ));
+            let names = [self.t("Full", "Tam"), self.t("Low", "Kısık"), self.t("Mute", "Sessiz")];
+            let keys: Vec<(&str, bool)> = OnTx::ALL.iter().zip(names).map(|(o, n)| (n, *o == self.on_tx)).collect();
+            if let Some(i) = ui::segmented(ui, &keys, RX()) {
+                self.on_tx = OnTx::ALL[i];
+                self.save();
+            }
+        });
+        if let Some(listener) = self.engine.as_ref().map(|e| e.listener.clone()) {
+            let (playing, seconds) = listener.echo();
+            if playing || (seconds > 0.5 && !on) {
+                let text = if playing { self.t("■ Stop", "■ Durdur").to_string() } else { format!("▶ {} · {seconds:.0} s", self.t("Last echo", "Son eko")) };
+                let tip = self.t(
+                    "Your last transmission as it came back from the satellite (its last 10 seconds)",
+                    "Son yayınınız, uydudan geri geldiği haliyle (son 10 saniyesi)",
+                );
+                if ui::choice_response(ui, &text, playing, RX()).on_hover_text(tip).clicked() {
+                    listener.toggle_echo();
+                }
+            }
+        }
     }
 
     // ---- Spectrum and waterfall ---------------------------------------------------
@@ -995,7 +1474,11 @@ impl App {
             let x = x_of(f);
             painter.line_segment([pos2(x, spec.top()), pos2(x, spec.bottom())], Stroke::new(1.0, GRID()));
             let label = if step >= 1e3 { format!("{:.3}", f / 1e6) } else { format!("{:.4}", f / 1e6) };
-            painter.text(pos2(x, scale_y), Align2::CENTER_CENTER, label, FontId::monospace(11.0), DIM());
+            // At the edges the label moves in, so it stays whole.
+            let galley = painter.layout_no_wrap(label, FontId::monospace(11.0), DIM());
+            let half = galley.size().x / 2.0 + 2.0;
+            let at = x.clamp(rect.left() + half, (rect.right() - half).max(rect.left() + half));
+            painter.galley(pos2(at - half + 2.0, scale_y - galley.size().y / 2.0), galley, DIM());
             f += step;
         }
         // Band plan: CW, digital (FT8), mixed, SSB and the beacons.
@@ -1027,16 +1510,20 @@ impl App {
         // Spectrum line, filled below.
         let (db_lo, db_hi) = (self.floor - 8.0, self.floor + 55.0);
         let y_of = |db: f32| spec.bottom() - ((db - db_lo) / (db_hi - db_lo)).clamp(0.0, 1.0) * (spec.height() - 14.0);
-        // Level scale in dBm (per FFT bin), every 10 dB, at the left.
+        // Level scale in dBm (per FFT bin) at the left, every 10 dB, or 20 and more where
+        // there is little height. The figures are drawn over the spectrum.
         let off = self.dbm(0.0);
-        let mut d = ((db_lo + off) / 10.0).ceil() * 10.0;
+        let per_10 = (y_of(db_lo) - y_of(db_lo + 10.0)).max(1.0);
+        let db_step = [10.0, 20.0, 30.0].into_iter().find(|s| per_10 * s / 10.0 >= 17.0).unwrap_or(60.0);
+        let mut scale = Vec::new();
+        let mut d = ((db_lo + off) / db_step).ceil() * db_step;
         while d <= db_hi + off {
             let y = y_of(d - off);
             if y > spec.top() + 16.0 && y < spec.bottom() - 4.0 {
                 painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0, GRID().gamma_multiply(0.7)));
-                painter.text(pos2(rect.left() + 4.0, y - 1.0), Align2::LEFT_BOTTOM, format!("{d:.0} dBm"), FontId::monospace(10.0), DIM());
+                scale.push((y, format!("{d:.0} dBm")));
             }
-            d += 10.0;
+            d += db_step;
         }
         if self.line.len() > 1 {
             let n = self.line.len();
@@ -1057,7 +1544,17 @@ impl App {
                 mesh.add_triangle(k + 1, k + 3, k + 2);
             }
             painter.add(egui::Shape::mesh(mesh));
+            if self.peak_hold && self.peaks.len() == n {
+                let top = self.peaks.iter().enumerate().map(|(i, &v)| pos2(points[i].x, y_of(v))).collect();
+                painter.add(egui::Shape::line(top, Stroke::new(1.0, MUTED().gamma_multiply(0.8))));
+            }
             painter.add(egui::Shape::line(points, Stroke::new(1.5, BLUE())));
+        }
+        for (y, label) in scale {
+            let galley = painter.layout_no_wrap(label, FontId::monospace(10.0), MUTED());
+            let r = Rect::from_min_size(pos2(rect.left() + 3.0, y - galley.size().y / 2.0), galley.size()).expand2(vec2(2.0, 0.0));
+            painter.rect_filled(r, CornerRadius::same(2), DEEP().gamma_multiply(0.75));
+            painter.galley(pos2(rect.left() + 3.0, r.top()), galley, MUTED());
         }
         // FT8 segment marker.
         let ft = x_of(FT_DIAL_HZ);
@@ -1065,7 +1562,7 @@ impl App {
             painter.text(pos2(ft + 3.0, spec.top() + 4.0), Align2::LEFT_TOP, "FT8", FontId::proportional(11.0), DIM());
         }
         // Receiver passband and dial.
-        let (pa, pb) = self.mode.passband(self.mode.default_bandwidth());
+        let (pa, pb) = self.mode.passband(self.rx_width());
         let listen = self.rx_listen();
         let rx_band = Rect::from_min_max(pos2(x_of(listen + pa), rect.top()), pos2(x_of(listen + pb), rect.bottom()));
         let rx_band = if rx_band.width() < 3.0 { rx_band.expand2(vec2((3.0 - rx_band.width()) / 2.0, 0.0)) } else { rx_band };
@@ -1103,6 +1600,7 @@ impl App {
                 self.tune_rx(self.rx_dial + steps as f64 * if shift { 100.0 } else { 10.0 });
             }
         }
+        self.waterfall_controls(ui, wf);
         let place = |app: &Self, x: f32| {
             let hz = hz_of(x);
             if app.auto_lock {
@@ -1131,6 +1629,37 @@ impl App {
         }
     }
 
+    /// The peak trace and the waterfall's contrast, small in the waterfall's bottom right
+    /// corner, over the oldest lines.
+    fn waterfall_controls(&mut self, ui: &mut egui::Ui, wf: Rect) {
+        let size = vec2(246.0, 26.0);
+        if wf.height() < size.y + 12.0 || wf.width() < 2.0 * size.x {
+            return;
+        }
+        let r = Rect::from_min_size(wf.max - size - vec2(6.0, 6.0), size);
+        // What is under them is not to be clicked through.
+        ui.interact(r, ui.id().with("waterfall_controls"), Sense::click());
+        ui.painter().rect_filled(r, CornerRadius::same(8), BG().gamma_multiply(0.85));
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(8.0, 3.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let ui = &mut inner;
+        let tip = self.t("Keeps the peaks on the spectrum, falling slowly", "Tepeleri spektrumda tutar, yavaşça düşer");
+        if ui::choice_response(ui, self.t("Peaks", "Tepe"), self.peak_hold, BLUE()).on_hover_text(tip).clicked() {
+            self.peak_hold = !self.peak_hold;
+        }
+        ui.label(RichText::new(self.t("Contrast", "Kontrast")).size(11.0).color(MUTED()));
+        ui.spacing_mut().slider_width = 100.0;
+        // To the right: less range, so more contrast.
+        let sum = WF_SPANS.0 + WF_SPANS.1;
+        let mut contrast = sum - self.wf_span;
+        let tip = self.t("Right: weak signals stand out. Double click: as it was", "Sağa: zayıf sinyaller belirginleşir. Çift tık: ilk hali");
+        let r = ui.add(egui::Slider::new(&mut contrast, WF_SPANS.0..=WF_SPANS.1).show_value(false)).on_hover_text(tip);
+        let span = if r.double_clicked() { WF_SPAN } else { sum - contrast };
+        if span != self.wf_span {
+            self.wf_span = span;
+            self.paint_waterfall();
+        }
+    }
+
     // ---- Bottom cards -------------------------------------------------------------
 
     fn decoders(&mut self, ui: &mut egui::Ui) {
@@ -1153,32 +1682,34 @@ impl App {
             });
         });
         let Some(e) = &self.engine else { return };
-        let lines: Vec<String> = match self.tab {
-            DecoderTab::Ft8 | DecoderTab::Ft4 => {
-                let worker = if self.tab == DecoderTab::Ft8 { &e.ft8 } else { &e.ft4 };
-                let messages = worker.messages();
-                let mut lines: Vec<String> = messages.iter().rev().take(60).map(ft_line).collect();
-                lines.reverse();
-                if lines.is_empty() {
-                    let waiting = if self.tab == DecoderTab::Ft4 && !self.ft4_on {
-                        self.t("FT4 decoding is off.", "FT4 çözme kapalı.")
-                    } else {
-                        self.t("Waiting for the end of the slot…", "Dilimin sonu bekleniyor…")
-                    };
-                    vec![waiting.to_string()]
+        if self.tab != DecoderTab::Cw {
+            let (worker, p) = if self.tab == DecoderTab::Ft8 { (&e.ft8, &FT8) } else { (&e.ft4, &FT4) };
+            let messages = worker.messages();
+            if messages.is_empty() {
+                let waiting = if self.tab == DecoderTab::Ft4 && !self.ft4_on {
+                    self.t("FT4 decoding is off.", "FT4 çözme kapalı.")
                 } else {
-                    lines
-                }
+                    self.t("Waiting for the end of the slot…", "Dilimin sonu bekleniyor…")
+                };
+                ui.label(RichText::new(waiting).monospace().size(12.0).color(MUTED()));
+                return;
             }
-            DecoderTab::Cw => match (self.mode, e.listener.cw()) {
-                (Mode::Cw, Some(cw)) => {
-                    // The last 600 characters (by character: Turkish letters are wider).
-                    let count = cw.text.chars().count();
-                    let text: String = cw.text.chars().skip(count.saturating_sub(600)).collect();
-                    vec![format!("{:.0} WPM {}", cw.wpm, if cw.key_down { "■" } else { "" }), text]
-                }
-                _ => vec![self.t("Switch to CW and click a CW signal.", "CW'ye geçip bir CW sinyaline tıklayın.").to_string()],
-            },
+            let tip = self.t("Double click: to this mode, with this station", "Çift tık: bu moda geç, bu istasyonu seç");
+            if let Some(m) = self.ft.rows(ui, &messages, tip) {
+                // The station is only picked: nothing goes out until Tx is enabled there.
+                self.set_digital(Some(p));
+                self.ft.pick(&m, p, false, self.lang == Lang::Tr);
+            }
+            return;
+        }
+        let lines = match (self.mode, e.listener.cw()) {
+            (Mode::Cw, Some(cw)) => {
+                // The last 600 characters (by character: Turkish letters are wider).
+                let count = cw.text.chars().count();
+                let text: String = cw.text.chars().skip(count.saturating_sub(600)).collect();
+                vec![format!("{:.0} WPM {}", cw.wpm, if cw.key_down { "■" } else { "" }), text]
+            }
+            _ => vec![self.t("Switch to CW and click a CW signal.", "CW'ye geçip bir CW sinyaline tıklayın.").to_string()],
         };
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             for l in lines {
@@ -1248,12 +1779,89 @@ impl App {
                 ui.checkbox(&mut self.compress, label);
             });
             ui.end_row();
-            ui.label(RichText::new(self.t("Volume", "Ses")).size(12.0));
-            let mut percent = self.volume * 100.0;
-            ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix(" %").step_by(1.0));
-            self.volume = percent / 100.0;
+            ui.label(RichText::new(self.t("Messages", "Ses kaydı")).size(12.0)).on_hover_text(self.t(
+                "Recorded messages, e.g. a CQ, sent instead of the microphone",
+                "Mikrofon yerine gönderilen kayıtlar, örneğin CQ",
+            ));
+            self.voice_ui(ui);
             ui.end_row();
         });
+    }
+
+    /// The recorded messages: an empty one is recorded with a click, a recorded one sent.
+    fn voice_ui(&mut self, ui: &mut egui::Ui) {
+        let rate = qo_all::audio::RATE;
+        let Some((state, listener)) = self.engine.as_ref().map(|e| (e.voice.clone(), e.listener.clone())) else { return };
+        let (recorded, full, sending) = {
+            let v = state.lock().unwrap();
+            let sending = v.sending.as_ref().map(|(clip, pos)| (clip.clone(), clip.len().saturating_sub(*pos) as f64 / rate));
+            (v.recording.as_ref().map(|r| r.len() as f64 / rate), v.full(rate), sending)
+        };
+        let can = self.armed && matches!(self.tx_capable, Some(Ok(())));
+        let (mut record, mut finish) = (None, full);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            for i in 0..voice::SLOTS {
+                let n = i + 1;
+                let going = self.clips[i].as_ref().and_then(|c| sending.as_ref().filter(|(s, _)| std::sync::Arc::ptr_eq(s, c))).map(|(_, left)| *left);
+                let (text, on, color) = match (&self.clips[i], self.recording == Some(i)) {
+                    (_, true) => (format!("■ {n} · {:.0} s", recorded.unwrap_or(0.0)), true, ALERT()),
+                    (None, _) => (format!("⏺ {n}"), false, MUTED()),
+                    (Some(_), _) if going.is_some() => (format!("■ {n} · {:.0} s", going.unwrap_or(0.0)), true, ALERT()),
+                    (Some(c), _) => (format!("▶ {n} · {:.0} s", c.len() as f64 / rate), true, if can { TX() } else { RX() }),
+                };
+                let tip = match (&self.clips[i], self.recording == Some(i)) {
+                    (_, true) => self.t("Click: recording ends", "Tık: kayıt biter"),
+                    (None, _) => self.t("Empty. Click: record from the microphone", "Boş. Tık: mikrofondan kaydet"),
+                    (Some(_), _) if can => self.t("Click: send. Right click: listen, record again, delete", "Tık: yayınla. Sağ tık: dinle, yeniden kaydet, sil"),
+                    (Some(_), _) => self.t("TX is off. Click: listen. Right click: record again, delete", "TX kapalı. Tık: dinle. Sağ tık: yeniden kaydet, sil"),
+                };
+                let r = ui::choice_response(ui, &text, on, color).on_hover_text(tip);
+                if r.clicked() {
+                    match &self.clips[i] {
+                        _ if self.recording == Some(i) => finish = true,
+                        _ if self.recording.is_some() => {}
+                        None => record = Some(i),
+                        Some(_) if going.is_some() => state.lock().unwrap().sending = None,
+                        Some(c) if can => state.lock().unwrap().send(c.clone()),
+                        Some(_) if listener.echo().0 => listener.toggle_echo(),
+                        Some(c) => listener.play(c.to_vec()),
+                    }
+                }
+                if let Some(c) = self.clips[i].clone().filter(|_| self.recording.is_none() && going.is_none()) {
+                    r.context_menu(|ui| {
+                        if ui.button(self.t("Listen", "Dinle")).clicked() {
+                            listener.play(c.to_vec());
+                            ui.close();
+                        }
+                        if ui.button(self.t("Record again", "Yeniden kaydet")).clicked() {
+                            record = Some(i);
+                            ui.close();
+                        }
+                        if ui.button(self.t("Delete", "Sil")).clicked() {
+                            self.clips[i] = None;
+                            if let Some(p) = voice::path(i) {
+                                let _ = std::fs::remove_file(p);
+                            }
+                            ui.close();
+                        }
+                    });
+                }
+            }
+        });
+        if let Some(i) = record {
+            self.recording = Some(i);
+            state.lock().unwrap().recording = Some(Vec::new());
+        } else if finish && let Some(i) = self.recording.take() {
+            // Nothing said: what was there stays.
+            let audio = state.lock().unwrap().recording.take().unwrap_or_default();
+            if let Some(clip) = voice::trim(&audio, rate) {
+                if let Some(Err(e)) = voice::path(i).map(|p| voice::save(&p, &clip, rate)) {
+                    self.warning = Some(e);
+                }
+                self.clips[i] = Some(std::sync::Arc::new(clip));
+            }
+        }
     }
 
     fn transmit(&mut self, ui: &mut egui::Ui) {
@@ -1305,7 +1913,8 @@ impl App {
             }
             // In FT8/FT4 the sequence keys the transmitter, in CW the keyer: no PTT.
             if self.digital.is_none() && self.mode != Mode::Cw {
-                if ui::ptt_button(ui, self.ptt_latched || on, can && self.armed) && can && self.armed {
+                let left = status.remaining.filter(|_| on).map(|r| r.as_secs_f32() / self.time_out_s.max(1) as f32);
+                if ui::ptt_button(ui, self.ptt_latched || on, can && self.armed, left) && can && self.armed {
                     self.ptt_latched = !self.ptt_latched;
                 }
             } else {
@@ -1316,10 +1925,9 @@ impl App {
             let state = match status.state {
                 TxState::Transmit => match status.remaining {
                     Some(r) => format!(
-                        "TX · {}:{:02} · ALC {:.0} dB\n{:.2} MS/s",
+                        "TX · {}:{:02}\n{:.2} MS/s",
                         r.as_secs() / 60,
                         r.as_secs() % 60,
-                        status.alc_db,
                         status.sent_rate / 1e6
                     ),
                     None => "TX".into(),
@@ -1422,9 +2030,7 @@ impl App {
             let (k_straight, k_dit, k_dah) = ui.input(|i| (i.key_down(egui::Key::Space), i.key_down(egui::Key::OpenBracket), i.key_down(egui::Key::CloseBracket)));
             let armed = self.armed;
             let mut k = keyer.lock().unwrap();
-            k.straight = armed && (straight || (k_straight && !typing));
-            k.dit = armed && (dit || (k_dit && !typing));
-            k.dah = armed && (dah || (k_dah && !typing));
+            k.set_window(armed && (straight || (k_straight && !typing)), armed && (dit || (k_dit && !typing)), armed && (dah || (k_dah && !typing)));
         });
         ui.label(RichText::new(self.t("Keyboard: Space = key, [ = dit, ] = dah", "Klavye: Boşluk = anahtar, [ = dit, ] = dah")).size(11.0).color(DIM()));
     }
@@ -1705,7 +2311,7 @@ impl App {
         // What the lines do now.
         if self.serial.active() {
             let st = self.serial.state();
-            let mut text = format!("PTT {}", if st.ptt { "●" } else { "○" });
+            let mut text = format!("PTT {}", if st.ptt { "⏺" } else { "○" });
             if self.serial.config.key_input != KeyInput::Off {
                 let (s, dit, dah) = st.key;
                 text += &format!(" · {} {}{}{}", self.t("key", "anahtar"), if s { "■" } else { "□" }, if dit { " dit" } else { "" }, if dah { " dah" } else { "" });
@@ -1813,6 +2419,25 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut self.edit_grid).desired_width(120.0).char_limit(6));
                 ui.end_row();
             });
+            if geo::position(&self.edit_grid).is_some() {
+                let text = match geo::pointing(&self.edit_grid) {
+                    Some(p) => format!(
+                        "{}: {} {:.1}° · {} {:.1}° · LNB {:.0}° {}",
+                        self.t("Dish", "Çanak"),
+                        self.t("azimuth", "azimut"),
+                        p.azimuth,
+                        self.t("elevation", "yükseliş"),
+                        p.elevation,
+                        p.skew.abs(),
+                        if p.skew >= 0.0 { "↻" } else { "↺" },
+                    ),
+                    None => self.t("QO-100 is below the horizon there", "QO-100 orada ufkun altında").to_string(),
+                };
+                ui.label(RichText::new(text).size(11.0).color(DIM())).on_hover_text(self.t(
+                    "Azimuth from true north (a compass shows magnetic north). LNB: turned from vertical, ↻ clockwise when you stand behind the dish and look at the satellite.",
+                    "Azimut gerçek kuzeye göredir (pusula manyetik kuzeyi gösterir). LNB: dikeyden dönüş; ↻ çanağın arkasında durup uyduya bakarken saat yönü.",
+                ));
+            }
             ui.label(self.t("ADIF log file", "ADIF log dosyası"));
             ui.add(egui::TextEdit::singleline(&mut self.edit_log).desired_width(ui.available_width() - 10.0));
             ui.horizontal(|ui| {
@@ -1853,6 +2478,8 @@ impl App {
             ui.label(RichText::new(cty_state).size(11.0).color(DIM()));
             ui.add_space(8.0);
             self.serial_settings(ui);
+            ui.add_space(8.0);
+            self.link_settings(ui);
             ui.add_space(12.0);
             // Only a change of the radio's set-up restarts it; the rest applies at once.
             let mut config = StationConfig {
@@ -1921,11 +2548,12 @@ fn offset_control(ui: &mut egui::Ui, name: &str, on: &mut bool, hz: &mut f64, co
 
 /// A sound device chooser: the device picked (Some(None) = the system's default), and
 /// whether the list was just opened (to read the devices again).
-fn device_combo(ui: &mut egui::Ui, salt: &str, list: &[qo_all::audio::OutputDevice], current: &Option<String>, default: &str) -> (Option<Option<String>>, bool) {
+fn device_combo(ui: &mut egui::Ui, salt: &str, width: f32, list: &[qo_all::audio::OutputDevice], current: &Option<String>, default: &str) -> (Option<Option<String>>, bool) {
     let name = current.as_ref().and_then(|id| list.iter().find(|d| &d.id == id)).map_or(default.to_string(), |d| d.name.clone());
-    let short: String = if name.chars().count() > 26 { name.chars().take(25).chain(['…']).collect() } else { name.clone() };
+    let fits = ((width / 7.3) as usize).max(5);
+    let short: String = if name.chars().count() > fits { name.chars().take(fits - 1).chain(['…']).collect() } else { name.clone() };
     let mut pick = None;
-    let r = egui::ComboBox::from_id_salt(salt).width(190.0).selected_text(RichText::new(short).size(12.0)).show_ui(ui, |ui| {
+    let r = egui::ComboBox::from_id_salt(salt).width(width).selected_text(RichText::new(short).size(12.0)).show_ui(ui, |ui| {
         if ui.selectable_label(current.is_none(), default).clicked() {
             pick = Some(None);
         }
@@ -1955,23 +2583,30 @@ fn clock(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-fn ft_line(m: &Ft8Message) -> String {
-    let s = m.slot % 86_400;
-    format!("{:02}{:02}{:02} {:+3.0} {:+4.1} {:4.0}  {}", s / 3600, s / 60 % 60, s % 60, m.snr_db, m.dt_s, m.audio_hz, m.text)
-}
-
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll(&ui.ctx().clone());
+    /// What goes on without the window being looked at: it is called before every drawing,
+    /// and also while the window is minimised.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
         // Space held = push to talk; Escape drops a latched PTT.
-        let typing = ui.ctx().egui_wants_keyboard_input();
-        let (space, escape) = ui.input(|i| (i.key_down(egui::Key::Space), i.key_pressed(egui::Key::Escape)));
+        let typing = ctx.egui_wants_keyboard_input();
+        let (space, escape) = ctx.input(|i| (i.key_down(egui::Key::Space), i.key_pressed(egui::Key::Escape)));
         if escape {
             self.ptt_latched = false;
             self.tune = false;
+            self.rig_ptt = false;
+            if let Some(e) = &self.engine {
+                e.voice.lock().unwrap().sending = None;
+            }
         }
+        // A recording is for the voice modes' card, where it is ended.
         let cw = self.mode == Mode::Cw && self.digital.is_none();
-        let ptt = self.armed && !cw && (self.ptt_latched || (space && !typing));
+        if (cw || self.digital.is_some()) && self.recording.take().is_some() && let Some(e) = &self.engine {
+            e.voice.lock().unwrap().recording = None;
+        }
+        self.serve_links();
+        let cw = self.mode == Mode::Cw && self.digital.is_none();
+        let ptt = self.armed && !cw && (self.ptt_latched || self.rig_ptt || (space && !typing));
         self.set_ptt(ptt);
         self.sync();
         if let (Some(p), Some(e)) = (self.digital, self.engine.as_ref()) {
@@ -1979,8 +2614,10 @@ impl eframe::App for App {
             let armed = self.armed && matches!(self.tx_capable, Some(Ok(())));
             self.ft.update(e, p, armed, dial, uplink, self.lang == Lang::Tr);
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(200));
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
 
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let bar = egui::Frame::new().fill(CARD()).inner_margin(egui::Margin::symmetric(14, 6));
         egui::Panel::top("header").frame(bar).show(ui, |ui| self.header(ui));
         egui::Panel::top("vfos").frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| self.vfos(ui));
@@ -1992,11 +2629,13 @@ impl eframe::App for App {
                 .show(ui, |ui| self.settings_panel(ui));
         }
         // The log, always in view under the cards.
-        egui::Panel::bottom("log")
-            .resizable(true)
-            .default_size(170.0)
-            .size_range(110.0..=480.0)
-            .frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 8 }))
+        // Folded it is another, fixed panel, so the open one keeps the height set for it.
+        let log = if self.log.one_line() {
+            egui::Panel::bottom("log_folded").resizable(false).exact_size(52.0)
+        } else {
+            egui::Panel::bottom("log").resizable(true).default_size(170.0).size_range(110.0..=480.0)
+        };
+        log.frame(egui::Frame::new().fill(BG()).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 8 }))
             .show(ui, |ui| {
                 ui::card(ui, DEEP(), |ui| {
                     ui.set_min_size(vec2(ui.available_width(), ui.available_height()));

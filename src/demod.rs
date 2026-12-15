@@ -186,7 +186,41 @@ impl Mode {
     }
 }
 
-/// Slow automatic gain for SSB and CW: fast attack, ~0.4 s decay.
+/// How fast the automatic gain comes back up after a strong signal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgcSpeed {
+    Fast,
+    #[default]
+    Medium,
+    Slow,
+}
+
+impl AgcSpeed {
+    pub const ALL: [AgcSpeed; 3] = [AgcSpeed::Fast, AgcSpeed::Medium, AgcSpeed::Slow];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AgcSpeed::Fast => "fast",
+            AgcSpeed::Medium => "medium",
+            AgcSpeed::Slow => "slow",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.name() == name)
+    }
+
+    /// Time in which the held level halves (s).
+    fn half_life(self) -> f64 {
+        match self {
+            AgcSpeed::Fast => 0.1,
+            AgcSpeed::Medium => 0.4,
+            AgcSpeed::Slow => 1.5,
+        }
+    }
+}
+
+/// Automatic gain for SSB and CW: fast attack, adjustable decay.
 struct Agc {
     peak: f32,
     attack: f32,
@@ -195,7 +229,11 @@ struct Agc {
 
 impl Agc {
     fn new(rate: f64) -> Self {
-        Self { peak: 1e-3, attack: (1.0 - (-1.0 / (0.002 * rate)).exp()) as f32, decay: 0.5f64.powf(1.0 / (0.4 * rate)) as f32 }
+        Self { peak: 1e-3, attack: (1.0 - (-1.0 / (0.002 * rate)).exp()) as f32, decay: Self::decay(rate, AgcSpeed::default()) }
+    }
+
+    fn decay(rate: f64, speed: AgcSpeed) -> f32 {
+        0.5f64.powf(1.0 / (speed.half_life() * rate)) as f32
     }
 
     fn apply(&mut self, x: f32) -> f32 {
@@ -230,6 +268,56 @@ impl Resampler {
     }
 }
 
+/// Automatic notch: a filter that learns to foresee the sound a few milliseconds ahead.
+/// A steady whistle can be foreseen and is taken out; speech changes too quickly.
+struct Notch {
+    weights: Vec<f32>,
+    /// The last samples, newest at `at`, kept twice so a stretch is never broken.
+    past: Vec<f32>,
+    at: usize,
+    delay: usize,
+    power: f32,
+}
+
+impl Notch {
+    /// Length of the filter, and how far ahead it looks (s).
+    const LENGTH_S: f64 = 0.010;
+    const AHEAD_S: f64 = 0.005;
+    /// How fast it learns and forgets.
+    const LEARN: f32 = 0.004;
+    const KEEP: f32 = 0.99998;
+
+    fn new(rate: f64) -> Self {
+        let (n, delay) = ((rate * Self::LENGTH_S) as usize, (rate * Self::AHEAD_S) as usize);
+        Self { weights: vec![0.0; n], past: vec![0.0; 2 * (n + delay)], at: 0, delay, power: 0.0 }
+    }
+
+    fn apply(&mut self, x: f32) -> f32 {
+        let size = self.past.len() / 2;
+        self.at = if self.at == 0 { size - 1 } else { self.at - 1 };
+        self.past[self.at] = x;
+        self.past[self.at + size] = x;
+        let n = self.weights.len();
+        let seen = &self.past[self.at + self.delay..self.at + self.delay + n];
+        let foreseen: f32 = seen.iter().zip(&self.weights).map(|(a, b)| a * b).sum();
+        let rest = x - foreseen;
+        self.power += (x * x - self.power) * 0.005;
+        let step = Self::LEARN * rest / (self.power * n as f32 + 1e-12);
+        // A burst after silence must not throw the filter off.
+        let step = step.clamp(-1.0 / (x.abs() + 1e-6), 1.0 / (x.abs() + 1e-6));
+        for (w, s) in self.weights.iter_mut().zip(seen) {
+            *w = *w * Self::KEEP + step * s;
+        }
+        if !rest.is_finite() {
+            self.weights.fill(0.0);
+            self.past.fill(0.0);
+            self.power = 0.0;
+            return 0.0;
+        }
+        rest
+    }
+}
+
 /// Settings a chain is built for; any change rebuilds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChainConfig {
@@ -249,6 +337,7 @@ pub struct Chain {
     channel: FirDecimator<Complex<f32>>,
     channel_rate: f64,
     agc: Agc,
+    notch: Option<Notch>,
     resampler: Resampler,
     /// Mean channel power of the last call (dBFS).
     pub level_db: f32,
@@ -282,11 +371,34 @@ impl Chain {
             channel,
             channel_rate: rate,
             agc: Agc::new(rate),
+            notch: None,
             resampler: Resampler { pos: 0.0, prev: 0.0 },
             level_db: -150.0,
             cw: (mode == Mode::Cw).then(|| crate::cw::CwDecoder::new(rate)),
             scratch: Vec::new(),
             scratch2: Vec::new(),
+        }
+    }
+
+    /// The same channel with another filter width: the gain, the CW text and the audio's
+    /// timing go on.
+    pub fn with_bandwidth(self, bandwidth: f64) -> Self {
+        let mut new = Self::new(ChainConfig { bandwidth, ..self.config });
+        (new.agc, new.notch, new.cw, new.resampler) = (self.agc, self.notch, self.cw, self.resampler);
+        new
+    }
+
+    pub fn set_agc(&mut self, speed: AgcSpeed) {
+        self.agc.decay = Agc::decay(self.channel_rate, speed);
+    }
+
+    /// The automatic notch, in the voice modes only (in CW it would take the signal).
+    pub fn set_notch(&mut self, on: bool) {
+        if on && self.config.mode != Mode::Cw {
+            let rate = self.channel_rate;
+            self.notch.get_or_insert_with(|| Notch::new(rate));
+        } else {
+            self.notch = None;
         }
     }
 
@@ -324,7 +436,9 @@ impl Chain {
         let mut audio: Vec<f32> = Vec::with_capacity(channel.len());
         let up = &mut self.side_shift.1;
         for &z in channel.iter() {
-            audio.push(self.agc.apply((z * up.next()).re));
+            let x = (z * up.next()).re;
+            let x = self.notch.as_mut().map_or(x, |n| n.apply(x));
+            audio.push(self.agc.apply(x));
         }
         self.scratch = a;
         self.scratch2 = b;
@@ -374,6 +488,46 @@ mod tests {
         let k = 20;
         let direct: f32 = (0..31).map(|j| taps[j] * input[3 * k + j - 30]).sum();
         assert!((whole[k] - direct).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_filter_can_be_narrowed_while_listening() {
+        let rate = 600e3;
+        let audio_rate = 48e3;
+        // Two tones, 1 kHz and 2.2 kHz above the dial.
+        let n = rate as usize;
+        let two: Vec<Complex<f32>> = tone(1e3, rate, n, 0.1).iter().zip(tone(2.2e3, rate, n, 0.1)).map(|(a, b)| a + b).collect();
+        let mut chain = Chain::new(ChainConfig { mode: Mode::Usb, bandwidth: 2.4e3, input_rate: rate, audio_rate });
+        let mut out = Vec::new();
+        chain.process(&two, 0.0, 1.0, None, &mut out);
+        let tail = &out[out.len() / 2..];
+        let ratio = bin_power(tail, 2.2e3, audio_rate) / bin_power(tail, 1e3, audio_rate);
+        assert!((ratio - 1.0).abs() < 0.2, "both pass at 2.4 kHz: {ratio}");
+        let mut chain = chain.with_bandwidth(1.2e3);
+        let mut out = Vec::new();
+        chain.process(&two, 0.0, 1.0, None, &mut out);
+        let tail = &out[out.len() / 2..];
+        let ratio = bin_power(tail, 2.2e3, audio_rate) / bin_power(tail, 1e3, audio_rate);
+        assert!(ratio < 0.01, "the upper one is cut at 1.2 kHz: {ratio}");
+    }
+
+    #[test]
+    fn agc_speeds() {
+        // A strong signal stops: how far the gain is back after 0.3 s.
+        let rate = 16e3;
+        let back = |speed| {
+            let mut agc = Agc::new(rate);
+            agc.decay = Agc::decay(rate, speed);
+            for _ in 0..1_600 {
+                agc.apply(1.0);
+            }
+            for _ in 0..4_800 {
+                agc.apply(0.0);
+            }
+            -20.0 * agc.peak.log10()
+        };
+        let (fast, medium, slow) = (back(AgcSpeed::Fast), back(AgcSpeed::Medium), back(AgcSpeed::Slow));
+        assert!((fast - 18.0).abs() < 1.0 && (medium - 4.5).abs() < 0.5 && (slow - 1.2).abs() < 0.3, "{fast} {medium} {slow}");
     }
 
     #[test]
@@ -442,5 +596,38 @@ mod tests {
         let mut y = Vec::new();
         hb.process(&x, &mut y);
         println!("first half-band: {:.1} ms per 0.1 s", t.elapsed().as_secs_f64() * 1e3);
+    }
+
+    #[test]
+    fn notch_takes_the_whistle_and_leaves_the_voice() {
+        let rate = 12_000.0;
+        let n = (rate * 6.0) as usize;
+        // Voice-like: a gliding pitch's harmonics in syllables.
+        let mut phase = 0.0f64;
+        let voice: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / rate;
+                phase += 2.0 * PI * (150.0 + 40.0 * (2.0 * PI * 0.9 * t).sin()) / rate;
+                let syllable = (0.5 + 0.5 * (2.0 * PI * 3.5 * t).sin()).powi(2);
+                ((3..16).map(|k| (k as f64 * phase + (k * k) as f64).sin()).sum::<f64>() * syllable * 0.03) as f32
+            })
+            .collect();
+        let whistle: Vec<f32> = (0..n).map(|i| (0.2 * (2.0 * PI * 1_234.0 * i as f64 / rate).sin()) as f32).collect();
+        // The last three seconds, when it has learnt.
+        let power = |x: &[f32]| 10.0 * (x[n / 2..].iter().map(|v| v * v).sum::<f32>() / (n / 2) as f32).log10();
+        let run = |x: &[f32]| {
+            let mut f = Notch::new(rate);
+            x.iter().map(|&v| f.apply(v)).collect::<Vec<f32>>()
+        };
+        let alone = power(&run(&whistle)) - power(&whistle);
+        assert!(alone < -30.0, "whistle {alone} dB");
+        let kept = power(&run(&voice)) - power(&voice);
+        assert!(kept > -4.0, "voice {kept} dB");
+        let both: Vec<f32> = voice.iter().zip(&whistle).map(|(a, b)| a + b).collect();
+        let out = run(&both);
+        // How much of the whistle is left in the mixture: its part in step with it.
+        let left: f32 = (n / 2..n).map(|i| out[i] * whistle[i]).sum::<f32>() / (n / 2..n).map(|i| whistle[i] * whistle[i]).sum::<f32>();
+        println!("whistle {alone:.1} dB, voice {kept:.1} dB, whistle under the voice {:.1} dB", 20.0 * left.abs().log10());
+        assert!(left.abs() < 0.1, "{left}");
     }
 }

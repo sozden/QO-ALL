@@ -6,6 +6,9 @@
 //! only at the right frequency shift and delay. The shift found is the uplink's error:
 //! the transmitter's own oscillator error, which the beacon lock of the receiver cannot
 //! see. Works on speech and on the tune tone alike.
+//!
+//! The same match tells which part of the downlink is the own signal, so its strength is
+//! measured next to the middle beacon's: on QO-100 nobody should be stronger than that.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -43,6 +46,14 @@ const EVERY_S: f64 = 6.0;
 const MIN_SCORE: f32 = 8.0;
 /// Spectra this far below the loudest one in the stretch count as silence (dB).
 const SILENCE_DB: f32 = 25.0;
+/// Strength: the stretch one reading uses, how often there is a new one, and how long
+/// after the start the first comes (s).
+const POWER_S: f64 = 3.0;
+const POWER_EVERY_S: f64 = 2.0;
+const POWER_FIRST_S: f64 = 3.0;
+/// The beacon within this of its middle, the noise beside it (Hz).
+const BEACON_HZ: f64 = 2_000.0;
+const NOISE_HZ: (f64, f64) = (3_000.0, 4_500.0);
 
 /// A stream brought to `RATE` around one frequency.
 pub struct Downconverter {
@@ -234,6 +245,57 @@ pub fn estimate(tx: &[Frame], rx: &[Frame]) -> Option<Estimate> {
     Some(Estimate { offset_hz: (li as f64 - max_lag as f64 + frac) * BIN_HZ, delay_s: delays[di], score })
 }
 
+fn linear(db: f32) -> f64 {
+    10f64.powf(db as f64 / 10.0)
+}
+
+/// How much stronger the own signal comes down than the beacon (dB): the power of its
+/// loudest tenths of a second (speech peaks) against the beacon's mean. Only where the
+/// transmitted spectrum has something is looked at, so a neighbour does not count.
+pub fn over_beacon(tx: &[Frame], rx: &[Frame], beacon: &[Frame], e: &Estimate) -> Option<f32> {
+    if beacon.len() < 5 {
+        return None;
+    }
+    // The beacon's mean spectrum, and the noise per bin: the middle value beside it.
+    let mean: Vec<f64> = (0..FRAME).map(|k| beacon.iter().map(|f| linear(f.db[k])).sum::<f64>() / beacon.len() as f64).collect();
+    let mut beside: Vec<f64> = [(-NOISE_HZ.1, -NOISE_HZ.0), (NOISE_HZ.0, NOISE_HZ.1)].iter().flat_map(|&(a, b)| mean[bin_of(a)..=bin_of(b)].to_vec()).collect();
+    beside.sort_by(f64::total_cmp);
+    let noise = beside[beside.len() / 2];
+    let inside = &mean[bin_of(-BEACON_HZ)..=bin_of(BEACON_HZ)];
+    let beacon_power = inside.iter().sum::<f64>() - noise * inside.len() as f64;
+    if beacon_power < noise * inside.len() as f64 * 0.5 {
+        return None;
+    }
+    let (lo, hi) = (bin_of(BAND_HZ.0), bin_of(BAND_HZ.1));
+    let peak = |f: &Frame| f.db[lo..=hi].iter().copied().fold(f32::MIN, f32::max);
+    let loudest = tx.iter().map(peak).fold(f32::MIN, f32::max);
+    let shift = (e.offset_hz / BIN_HZ).round() as isize;
+    let hop_s = HOP as f64 / RATE;
+    let mut own: Vec<f64> = tx
+        .iter()
+        .filter(|f| peak(f) >= loudest - SILENCE_DB)
+        .filter_map(|f| {
+            let t = f.t + e.delay_s;
+            let back = rx.iter().min_by(|a, b| (a.t - t).abs().total_cmp(&(b.t - t).abs())).filter(|r| (r.t - t).abs() <= hop_s * 0.6)?;
+            let floor = peak(f) - SILENCE_DB;
+            Some((lo..=hi).filter(|&k| f.db[k] >= floor).filter_map(|k| back.db.get((k as isize + shift) as usize)).map(|&d| linear(d) - noise).sum())
+        })
+        .collect();
+    if (own.len() as f64) * hop_s < 1.0 {
+        return None;
+    }
+    own.sort_by(f64::total_cmp);
+    let power = own[own.len() * 9 / 10];
+    (power > 0.0).then(|| (10.0 * (power / beacon_power).log10()) as f32)
+}
+
+/// A reading of the own signal's strength over the beacon's (dB).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PowerReading {
+    pub over_beacon_db: f32,
+    pub at: Instant,
+}
+
 /// A measurement handed to the window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Measurement {
@@ -254,6 +316,15 @@ struct Inner {
     last_tx: f64,
     first_tx: Option<f64>,
     latest: Option<Measurement>,
+    /// Receiver frequency (IF) of the middle beacon, and its spectra while transmitting.
+    beacon_hz: Option<f64>,
+    beacon_frames: VecDeque<Frame>,
+    /// When this transmission began, and when the next strength reading is due.
+    started: f64,
+    power_due: f64,
+    /// Nothing sent before this counts for the strength (the power was changed).
+    power_from: f64,
+    power: Option<PowerReading>,
 }
 
 /// Shared between the transmit thread (what goes out), the receive side (what comes
@@ -276,6 +347,12 @@ impl Default for SelfCheck {
                 last_tx: f64::MIN,
                 first_tx: None,
                 latest: None,
+                beacon_hz: None,
+                beacon_frames: VecDeque::new(),
+                started: f64::MIN,
+                power_due: f64::MAX,
+                power_from: f64::MIN,
+                power: None,
             })),
             epoch: Instant::now(),
         }
@@ -303,6 +380,26 @@ impl SelfCheck {
         s.expected_hz = hz;
     }
 
+    /// Where the middle beacon comes down (IF).
+    pub fn set_beacon(&self, hz: Option<f64>) {
+        self.inner.lock().unwrap().beacon_hz = hz;
+    }
+
+    /// The transmit power changed: the strength is measured anew.
+    pub fn power_changed(&self) {
+        let now = self.now();
+        let mut s = self.inner.lock().unwrap();
+        s.power = None;
+        // What is still on its way to the radio goes out at the old power: wait for it.
+        s.power_from = now + DELAY_S.1;
+        s.power_due = s.power_due.max(now + DELAY_S.1 + POWER_FIRST_S);
+    }
+
+    /// The own signal's strength, as last measured.
+    pub fn power(&self) -> Option<PowerReading> {
+        self.inner.lock().unwrap().power
+    }
+
     /// What the modulator sends: complex baseband with the carrier at zero, at `rate`.
     pub fn push_tx(&self, baseband: &[Complex<f32>], rate: f64) {
         let now = self.now();
@@ -314,6 +411,10 @@ impl SelfCheck {
         s.tx_down.as_mut().expect("tx downconverter").process(baseband, 0.0, &mut down);
         let frames = s.tx_framer.push(&down, now);
         if !frames.is_empty() {
+            if now - s.last_tx > 1.0 {
+                s.started = now;
+                s.power_due = now + POWER_FIRST_S;
+            }
             s.last_tx = now;
             s.first_tx.get_or_insert(frames[0].t);
         }
@@ -337,6 +438,8 @@ impl SelfCheck {
         let mut down: Option<Downconverter> = None;
         let mut framer = Framer::default();
         let mut buf = Vec::new();
+        // The beacon is only followed while there is something to compare it with.
+        let mut beacon: Option<(Downconverter, Framer)> = None;
         loop {
             let block = match blocks.recv_timeout(Duration::from_millis(500)) {
                 Ok(b) => b,
@@ -344,11 +447,31 @@ impl SelfCheck {
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             let now = self.now();
-            let Some(expected) = self.inner.lock().unwrap().expected_hz else {
+            let (expected, beacon_hz, last_tx) = {
+                let s = self.inner.lock().unwrap();
+                (s.expected_hz, s.beacon_hz, s.last_tx)
+            };
+            let Some(expected) = expected else {
                 down = None;
                 continue;
             };
-            if (expected - block.center_hz).abs() > block.sample_rate / 2.0 - 8e3 {
+            let inside = |hz: f64| (hz - block.center_hz).abs() <= block.sample_rate / 2.0 - 8e3;
+            let beacon_frames = match beacon_hz.filter(|hz| now - last_tx < DELAY_S.1 + 0.5 && inside(*hz)) {
+                Some(hz) => {
+                    if beacon.as_ref().is_none_or(|(d, _)| d.in_rate() != block.sample_rate) {
+                        beacon = Some((Downconverter::new(block.sample_rate), Framer::default()));
+                    }
+                    let (d, f) = beacon.as_mut().expect("beacon downconverter");
+                    buf.clear();
+                    d.process(&block.samples, hz - block.center_hz, &mut buf);
+                    f.push(&buf, now)
+                }
+                None => {
+                    beacon = None;
+                    Vec::new()
+                }
+            };
+            if !inside(expected) {
                 continue;
             }
             if down.as_ref().is_none_or(|d| d.in_rate() != block.sample_rate) {
@@ -358,16 +481,30 @@ impl SelfCheck {
             buf.clear();
             down.as_mut().expect("rx downconverter").process(&block.samples, expected - block.center_hz, &mut buf);
             let frames = framer.push(&buf, now);
-            let job = {
+            let (job, power_job) = {
                 let mut s = self.inner.lock().unwrap();
                 s.rx_frames.extend(frames);
                 while s.rx_frames.front().is_some_and(|f| f.t < now - KEEP_S) {
                     s.rx_frames.pop_front();
                 }
+                s.beacon_frames.extend(beacon_frames);
+                while s.beacon_frames.front().is_some_and(|f| f.t < now - KEEP_S) {
+                    s.beacon_frames.pop_front();
+                }
+                // The strength: every so often while transmitting, and after the end.
+                let sending = now - s.last_tx < 0.3;
+                let power_job = (now >= s.power_due).then(|| {
+                    s.power_due = if sending { now + POWER_EVERY_S } else { f64::MAX };
+                    // Back from the satellite by now.
+                    let to = (now - DELAY_S.1 * 0.6).min(s.last_tx);
+                    let from = (to - POWER_S).max(s.power_from).max(s.started - 0.2);
+                    let pick = |v: &VecDeque<Frame>, a: f64, b: f64| v.iter().filter(|f| f.t >= a && f.t <= b).cloned().collect::<Vec<_>>();
+                    (pick(&s.tx_frames, from, to), pick(&s.rx_frames, from, now), pick(&s.beacon_frames, from, now))
+                });
                 // Measure once the transmission has ended and its echo is in, or every
                 // so often during a long one.
                 let ended = now - s.last_tx > DELAY_S.1 + 0.2;
-                match s.first_tx {
+                let job = match s.first_tx {
                     Some(first) if (ended && s.last_tx - first >= MIN_SOUND_S) || now - first >= EVERY_S + DELAY_S.1 => {
                         s.first_tx = if ended { None } else { Some(now) };
                         let from = s.last_tx - ANALYSE_S;
@@ -380,8 +517,19 @@ impl SelfCheck {
                         None
                     }
                     _ => None,
-                }
+                };
+                (job, power_job)
             };
+            if let Some((tx, rx, beacon)) = power_job
+                && let Some(e) = estimate(&tx, &rx)
+                && let Some(over_beacon_db) = over_beacon(&tx, &rx, &beacon, &e)
+            {
+                let mut s = self.inner.lock().unwrap();
+                // Unless the power was changed meanwhile.
+                if tx.first().is_some_and(|f| f.t >= s.power_from) {
+                    s.power = Some(PowerReading { over_beacon_db, at: Instant::now() });
+                }
+            }
             if let Some((tx, rx)) = job
                 && let Some(e) = estimate(&tx, &rx)
             {
@@ -473,6 +621,44 @@ mod tests {
         let rx = echo(&tone, -423.0, 0.27, 0.02);
         let e = estimate(&tx, &rx).expect("a match");
         assert!((e.offset_hz + 423.0).abs() < 3.0, "{e:?}");
+    }
+
+    /// The own voice against a beacon of known strength, a louder neighbour beside it.
+    #[test]
+    fn strength_over_the_beacon() {
+        let x = voice(4.0);
+        let tx = frames(&x, 0.0);
+        let mut seed = 7;
+        // Keyed noise-like beacon: phase changes 400 times a second.
+        let mut sign = 1.0f32;
+        let beacon: Vec<Complex<f32>> = noise(x.len(), 0.01, &mut seed)
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                if i % 30 == 0 && n.re > 0.0 {
+                    sign = -sign;
+                }
+                n + Complex::new(0.05 * sign, 0.0)
+            })
+            .collect();
+        let reading = |gain: f32, offset: f64| {
+            let mut seed = 99;
+            let n = noise(x.len(), 0.01, &mut seed);
+            let turn = |hz: f64, i: usize| Complex::from_polar(1.0, (2.0 * PI * hz * i as f64 / RATE) as f32);
+            let rx: Vec<Complex<f32>> = x.iter().zip(&n).enumerate().map(|(i, (z, n))| z * gain * turn(offset, i) + n + turn(3_900.0, i) * 0.3).collect();
+            let rx = frames(&rx, 0.3);
+            let e = estimate(&tx, &rx).expect("a match");
+            over_beacon(&tx, &rx, &frames(&beacon, 0.3), &e).expect("a reading")
+        };
+        let (a, b) = (reading(0.1, 0.0), reading(0.2, 137.0));
+        assert!((b - a - 6.0).abs() < 1.0, "twice the voltage: {a} → {b}");
+        // The voice's loudest frames against the beacon's power, worked out directly.
+        let mut loud: Vec<f32> = x.chunks(FRAME).map(|c| c.iter().map(|z| z.norm_sqr()).sum::<f32>() / c.len() as f32 * 0.01).collect();
+        loud.sort_by(f32::total_cmp);
+        let expected = 10.0 * (loud[loud.len() * 9 / 10] / 0.0025).log10();
+        assert!((a - expected).abs() < 2.0, "{a}, expected {expected}");
+        let e = Estimate { offset_hz: 0.0, delay_s: 0.3, score: 20.0 };
+        assert_eq!(over_beacon(&tx, &tx, &frames(&noise(x.len(), 0.05, &mut seed), 0.3), &e), None, "no beacon");
     }
 
     #[test]

@@ -6,7 +6,7 @@ Full-duplex SSB, CW and FT8/FT4 transceiver for the narrow-band transponder of t
 (Es'hail-2) geostationary satellite. Listen on 10 GHz and transmit on 2.4 GHz at the same
 time with one ADALM-Pluto (or a similar AD936x radio over Ethernet or USB).
 
-**Status: 0.7.1.** SSB, FT8, the beacon lock and the automatic uplink correction are in
+**Status: 0.8.0.** SSB, FT8, the beacon lock and the automatic uplink correction are in
 use on the air with a Pluto on Ethernet; CW sending is new.
 Windows (64-bit and 32-bit) and Linux (x86-64) packages.
 Reports are welcome in the [issues](https://github.com/sozden/QO-ALL/issues). See the
@@ -65,6 +65,14 @@ narrow-band uplink, never on the beacons.
 - The log always in view at the bottom; microphone and speaker chosen on the main screen
 - **S-meter** (S units from the noise floor, S/N in dB), the level in dBm with a one-step
   calibration, and the band plan (CW, FT8, SSB, beacons) under the spectrum
+- **Transmit display**: microphone peaks, ALC, compressor, time left, and the own
+  signal's strength against the beacon (BCN) with a warning when it is stronger
+- **Recorded voice messages** (three, 30 s each), the **last echo** played back, an
+  **automatic notch**, receive filter and AGC settings, waterfall contrast and peak trace
+- **Other programs** on this computer: rigctld (Hamlib) for loggers and WSJT-X's UDP
+  messages for GridTracker and JTAlert, both off unless switched on
+- **Distance** in the log and beside FT8/FT4 calls; the dish's azimuth, elevation and LNB
+  skew for your locator; a few CQs after a contact that came from your own CQ
 - A Pluto on Ethernet runs at 0.6 MS/s with FIR filters in the radio (it takes only about
   5 MB/s); USB and gigabit radios such as the LibreSDR at 2.4 MS/s
 
@@ -91,7 +99,7 @@ QO-100 (Es'hail-2) uydusunun dar bant transponderi için full duplex SSB ve FT8/
 alıcı-verici. Tek bir ADALM-Pluto (veya Ethernet/USB ile bağlı benzer AD936x cihaz) ile
 10 GHz'de dinlerken aynı anda 2.4 GHz'de yayın yapılır.
 
-**Durum: 0.7.1.** SSB, FT8, beacon kilidi ve otomatik uplink
+**Durum: 0.8.0.** SSB, FT8, beacon kilidi ve otomatik uplink
 düzeltmesi Ethernet'li Pluto ile yayında kullanılıyor; CW gönderimi yeni. Windows (64 ve
 32 bit) ve Linux paketleri [sürümler](https://github.com/sozden/QO-ALL/releases) sayfasında;
 Windows'ta açıp `qo-all.exe`'yi çalıştırmak yeterli, Linux'ta `INSTALL.txt`'ye bakın. Hata ve önerileri [issues](https://github.com/sozden/QO-ALL/issues)
@@ -117,6 +125,12 @@ düzeltilir. Tune düğmesi her modda (SSB'de 1 kHz ton).
 dBm seviyesi ve spektrumun altında bant planı (CW, FT8, SSB, beacon'lar).
 Ethernet'li Pluto 0.6 MS/s (cihazda FIR filtresi); USB'de ve LibreSDR gibi gigabit
 cihazlarda 2.4 MS/s.
+**Yayın göstergesi**: mikrofon tepeleri, ALC, kompresör, kalan süre ve kendi sinyalinin
+beacon'a göre gücü (BCN), beacon'dan güçlüyse uyarı. **Kayıtlı ses mesajları** (üç, 30'ar
+sn), **son yankı**, **otomatik çentik**, alma filtresi ve AGC, şelale kontrastı ve tepe
+izi. **Diğer programlar**: loglayıcılar için rigctld (Hamlib) ve GridTracker/JTAlert için
+WSJT-X UDP mesajları (açılmadıkça kapalı). Logda ve FT8/FT4'te **uzaklık**, lokatörünüz
+için çanak azimut/yükseliş/LNB açısı; kendi CQ'nuzdan gelen QSO'dan sonra birkaç CQ daha.
 **Cihazlar**: alma ve gönderme için ADALM-Pluto ve LibreSDR (AD936x); yalnızca alma için
 USB ya da ağ (rtl_tcp) üzerinden RTL-SDR ve HackRF One. Yayın ancak ayarlarda **TX etkin**
 işaretliyse yapılır (anten/SWR uyarısıyla). **Seri port**: DTR/RTS'den PTT çıkışı,

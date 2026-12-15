@@ -104,10 +104,11 @@ impl Compressor {
         Self { envelope: Envelope::new(rate, 0.005, 0.2), threshold, ratio, makeup }
     }
 
-    fn apply(&mut self, x: f32) -> f32 {
+    /// The compressed sample and the gain it was turned down by.
+    fn apply(&mut self, x: f32) -> (f32, f32) {
         let env = self.envelope.follow(x.abs());
         let gain = if env > self.threshold { (self.threshold / env).powf(1.0 - 1.0 / self.ratio) } else { 1.0 };
-        x * gain * self.makeup
+        (x * gain * self.makeup, gain)
     }
 }
 
@@ -131,8 +132,8 @@ pub struct SsbModulator {
     offset: Mixer,
     /// Largest gain reduction of the limiter in the last call (dB, ≥ 0): the ALC reading.
     pub alc_db: f32,
-    /// Peak audio level after the microphone gain in the last call (dBFS).
-    pub mic_peak_db: f32,
+    /// Largest gain reduction of the compressor in the last call (dB, ≥ 0).
+    pub comp_db: f32,
     /// The SSB signal of the last call at the audio rate, carrier at zero (for finding
     /// it again on the downlink).
     pub baseband: Vec<Complex<f32>>,
@@ -168,7 +169,7 @@ impl SsbModulator {
             resampler: Resampler { pos: 0.0, prev: Complex::default() },
             offset: Mixer::new(0.0, out_rate),
             alc_db: 0.0,
-            mic_peak_db: -150.0,
+            comp_db: 0.0,
             baseband: Vec::new(),
             scratch: Vec::new(),
             scratch2: Vec::new(),
@@ -188,24 +189,18 @@ impl SsbModulator {
     /// slightly above 1 produces fewer samples.
     pub fn process(&mut self, audio: &[f32], speed: f64, out: &mut Vec<Complex<f32>>) {
         let mut speech = Vec::with_capacity(audio.len());
-        let mut peak = 0f32;
-        let scaled: Vec<f32> = audio
-            .iter()
-            .map(|&x| {
-                let v = x * self.mic_gain;
-                peak = peak.max(v.abs());
-                v
-            })
-            .collect();
-        self.mic_peak_db = 20.0 * (peak + 1e-9).log10();
+        let scaled: Vec<f32> = audio.iter().map(|&x| x * self.mic_gain).collect();
         self.speech.process(&scaled, &mut speech);
         let mut a = std::mem::take(&mut self.scratch);
         let mut b = std::mem::take(&mut self.scratch2);
         a.clear();
+        let mut compression = 1f32;
         for &x in &speech {
-            let x = if self.compress { self.compressor.apply(x) } else { x };
+            let (x, gain) = if self.compress { self.compressor.apply(x) } else { (x, 1.0) };
+            compression = compression.min(gain);
             a.push(Complex::new(x, 0.0) * self.down.next());
         }
+        self.comp_db = -20.0 * compression.log10();
         b.clear();
         self.sideband.process(&a, &mut b);
         // Back to the sideband's place, then the limiter keeps the envelope at PEAK.

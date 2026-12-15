@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use num_complex::Complex;
 
-use crate::audio::{self, AudioBuffer, AudioInput, AudioOutput, Volume};
+use crate::audio::{self, AudioBuffer, AudioInput, AudioOutput, Playback, Volume};
 use crate::bandplan::Refusal;
 use crate::beacon::{self, QO100_BEACON_HZ, SharedBeacon};
 use crate::demod::Mode;
@@ -24,6 +24,7 @@ use crate::selfcheck::SelfCheck;
 use crate::sim::SimRx;
 use crate::source::{self, Block, Frame, View};
 use crate::tx::SsbModulator;
+use crate::voice::Voice;
 use crate::vox::{DelayLine, TxControl, TxState, Vox, VoxSettings};
 
 /// Blocks a consumer may have queued before new ones are dropped for it.
@@ -36,10 +37,24 @@ const TUNE_LEVEL: f32 = 1.0;
 const TUNE_CHUNK_S: f64 = 0.02;
 /// Silence sent ahead of a transmission (s): the radio's queue then holds this much in
 /// reserve, so network jitter does not break up the voice.
-const TX_LEAD_S: f64 = 0.06;
+const TX_LEAD_S: f64 = 0.05;
 /// The transmitter stays on this long after the CW key was last busy, so it does not
 /// switch between the elements.
 const CW_HANG: Duration = Duration::from_millis(800);
+/// In CW the keyer runs by the clock, in steps of about this, not by how fast the radio
+/// takes samples: the radio's queue then stays at `TX_LEAD_S` and the gaps of a key worked
+/// by hand go out as long as they were.
+const CW_STEP: Duration = Duration::from_millis(3);
+/// Most keyed audio made in one step after a hold-up (s).
+const CW_CATCH_UP_S: f64 = 0.25;
+/// Level of the CW sidetone in the speaker, and the most of it kept waiting there (s).
+const SIDETONE_LEVEL: f32 = 0.25;
+const SIDETONE_QUEUE_S: f64 = 0.08;
+/// The receiver stays turned down this long after a transmission: until its end has come
+/// back from the satellite and through the speaker's queue.
+const DUCK_HANG: Duration = Duration::from_millis(450);
+/// How fast the level readings fall back (dB/s).
+const METER_FALL: f32 = 25.0;
 /// Room kept at the band edges for the transmit signal (Hz).
 const TX_EDGE_HZ: f64 = 40e3;
 
@@ -222,6 +237,8 @@ pub struct TxSettings {
     /// Band plan check of the signal's place.
     pub band: Result<(), Refusal>,
     pub time_out: Duration,
+    /// Factor on the received audio while transmitting (1: as it is, 0: silent).
+    pub duck: f32,
 }
 
 impl Default for TxSettings {
@@ -242,6 +259,7 @@ impl Default for TxSettings {
             drive: 1.0,
             band: Ok(()),
             time_out: crate::vox::DEFAULT_TIME_OUT,
+            duck: 1.0,
         }
     }
 }
@@ -253,8 +271,11 @@ pub struct TxStatus {
     /// Microphone level (dBFS) and VOX keying.
     pub mic_db: f32,
     pub vox_keyed: bool,
-    /// Limiter gain reduction while transmitting (dB).
+    /// Microphone peaks after the microphone gain (dBFS), falling back slowly.
+    pub mic_peak_db: f32,
+    /// Gain reduction of the limiter and of the compressor while transmitting (dB).
     pub alc_db: f32,
+    pub comp_db: f32,
     /// Time left before the time-out timer stops the transmission.
     pub remaining: Option<Duration>,
     /// Samples per second handed to the radio while transmitting (should be its rate).
@@ -268,7 +289,7 @@ pub struct TxStatus {
 
 impl Default for TxStatus {
     fn default() -> Self {
-        Self { state: TxState::Receive, mic_db: -150.0, vox_keyed: false, alc_db: 0.0, remaining: None, sent_rate: 0.0, digital_started: None, digital_missed: None, error: None }
+        Self { state: TxState::Receive, mic_db: -150.0, vox_keyed: false, mic_peak_db: -150.0, alc_db: 0.0, comp_db: 0.0, remaining: None, sent_rate: 0.0, digital_started: None, digital_missed: None, error: None }
     }
 }
 
@@ -317,6 +338,8 @@ pub struct Engine {
     pub digital: Arc<Mutex<DigitalState>>,
     /// CW keyer (text, straight key, paddles).
     pub keyer: Arc<Mutex<crate::keyer::Keyer>>,
+    /// Recorded messages: what is being recorded or sent.
+    pub voice: Arc<Mutex<Voice>>,
     pub mic_rate: f64,
     pub tx: Arc<Mutex<TxSettings>>,
     pub tx_status: Arc<Mutex<TxStatus>>,
@@ -326,7 +349,7 @@ pub struct Engine {
     stop: Arc<AtomicBool>,
     /// What the speaker plays from and the microphone goes to, kept so the devices can
     /// be changed while the station runs.
-    audio: AudioBuffer,
+    playback: Playback,
     mic_sink: SyncSender<Vec<f32>>,
     audio_out: Option<AudioOutput>,
     mic: Option<AudioInput>,
@@ -342,9 +365,8 @@ impl Engine {
         let stop = Arc::new(AtomicBool::new(false));
 
         // Speaker.
-        let audio = AudioBuffer::default();
-        let volume = Volume::new(volume);
-        let (audio_out, speaker) = match audio::open(config.speaker.as_deref(), audio.clone(), volume.clone()) {
+        let playback = Playback::new(volume);
+        let (audio_out, speaker) = match audio::open(config.speaker.as_deref(), playback.clone()) {
             Ok(out) => {
                 let name = out.name.clone();
                 (Some(out), Ok(name))
@@ -361,7 +383,7 @@ impl Engine {
             consumers.push(tx);
             rx
         };
-        listener.spawn(channel(), audio.clone());
+        listener.spawn(channel(), playback.received.clone());
         let beacon = beacon::spawn(channel(), QO100_BEACON_HZ, config.lnb_lo_hz, 0.0);
         let ft8 = Ft8::new(&crate::ft8::FT8);
         ft8.spawn(channel());
@@ -397,6 +419,7 @@ impl Engine {
         let mic_rate = audio::RATE;
         let digital = Arc::new(Mutex::new(DigitalState::default()));
         let keyer = Arc::new(Mutex::new(crate::keyer::Keyer::new(mic_rate, 20.0)));
+        let voice: Arc<Mutex<Voice>> = Arc::default();
         let tx_settings = Arc::new(Mutex::new(tx));
         let tx_status = Arc::new(Mutex::new(TxStatus::default()));
         let (handoff_tx, handoff_rx) = mpsc::sync_channel::<Box<dyn TxDevice>>(1);
@@ -412,6 +435,9 @@ impl Engine {
                 selfcheck: selfcheck.clone(),
                 digital: digital.clone(),
                 keyer: keyer.clone(),
+                voice: voice.clone(),
+                sidetone: playback.sidetone.clone(),
+                duck: playback.duck.clone(),
                 stop: stop.clone(),
                 tx_lo_hz: config.tx_lo_hz,
                 rate: config.tx_rate(),
@@ -441,20 +467,21 @@ impl Engine {
             events: ev_rx,
             view,
             listener,
-            volume,
+            volume: playback.volume.clone(),
             beacon,
             ft8,
             ft4,
             selfcheck,
             digital,
             keyer,
+            voice,
             mic_rate,
             tx: tx_settings,
             tx_status,
             microphone,
             speaker,
             stop,
-            audio,
+            playback,
             mic_sink: mic_tx,
             audio_out,
             mic,
@@ -464,7 +491,7 @@ impl Engine {
     /// Plays on another speaker (None: the system's default) without stopping anything.
     pub fn set_speaker(&mut self, id: Option<String>) {
         self.audio_out = None;
-        match audio::open(id.as_deref(), self.audio.clone(), self.volume.clone()) {
+        match audio::open(id.as_deref(), self.playback.clone()) {
             Ok(out) => {
                 self.speaker = Ok(out.name.clone());
                 self.audio_out = Some(out);
@@ -588,6 +615,10 @@ struct TxLink {
     selfcheck: SelfCheck,
     digital: Arc<Mutex<DigitalState>>,
     keyer: Arc<Mutex<crate::keyer::Keyer>>,
+    voice: Arc<Mutex<Voice>>,
+    /// The speaker's queue for the CW sidetone, and the factor on the received audio.
+    sidetone: AudioBuffer,
+    duck: Volume,
     stop: Arc<AtomicBool>,
     tx_lo_hz: f64,
     rate: f64,
@@ -596,6 +627,10 @@ struct TxLink {
 
 fn db_to_gain(db: f32) -> f32 {
     10f32.powf(db / 20.0)
+}
+
+fn gain_to_db(gain: f32) -> f32 {
+    20.0 * (gain + 1e-7).log10()
 }
 
 fn transmit(link: TxLink) {
@@ -620,6 +655,15 @@ fn transmit(link: TxLink) {
     // The last time the CW key was busy (the transmitter stays on a little after).
     let mut cw_last: Option<Instant> = None;
     let mut cw_audio = Vec::new();
+    // While sending CW: when its clock started and the samples made since.
+    let mut cw_clock: Option<(Instant, usize)> = None;
+    // When the transmitter was last on.
+    let mut last_on: Option<Instant> = None;
+    // VOX is not to take the replay of the last transmission for the operator.
+    let mut vox_blocked = false;
+    // Level readings (microphone peaks, limiter, compressor) and when they last fell.
+    let mut meters = (-150.0f32, 0.0f32, 0.0f32);
+    let mut metered = Instant::now();
     // Samples sent in the current second, and the rate of the last one.
     let mut sent = (Instant::now(), 0usize);
     let mut sent_rate = 0.0;
@@ -644,27 +688,41 @@ fn transmit(link: TxLink) {
         // the microphone, or the radio would be fed slower than real time.
         // A digital job going out is paced the same way; one about to start is waited
         // for in short steps, so it starts on time.
-        let tuning = on && link.settings.lock().unwrap().tune;
+        let now = *link.settings.lock().unwrap();
+        let tuning = on && now.tune;
         let soon = link.digital.lock().unwrap().job.as_ref().is_some_and(|j| j.start_utc - now_utc() < 0.05);
-        let keying = on && link.settings.lock().unwrap().cw && link.keyer.lock().unwrap().busy();
-        let wait = if tuning || keying || (on && feed.is_some()) {
+        let voice_going = on && link.voice.lock().unwrap().sending.is_some();
+        let wait = if tuning || voice_going || (on && feed.is_some()) {
             Duration::ZERO
         } else if soon {
             Duration::from_millis(2)
         } else {
             Duration::from_millis(20)
         };
+        let cw_ready = now.cw && !now.digital && !now.tune && now.armed;
         let chunk = match &link.mic {
+            // CW: short steps, whenever the microphone delivers.
+            Some(rx) if cw_ready => {
+                thread::sleep(CW_STEP);
+                match rx.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
             Some(rx) => match rx.recv_timeout(wait) {
                 Ok(c) => Some(c),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             },
             None => {
-                thread::sleep(wait);
+                thread::sleep(if cw_ready { CW_STEP } else { wait });
                 None
             }
         };
+        let fall = METER_FALL * metered.elapsed().as_secs_f32();
+        metered = Instant::now();
+        meters = ((meters.0 - fall).max(-150.0), (meters.1 - fall).max(0.0), (meters.2 - fall).max(0.0));
         let s = *link.settings.lock().unwrap();
         vox.settings = s.vox;
         control.time_out = s.time_out;
@@ -672,7 +730,12 @@ fn transmit(link: TxLink) {
         let preroll = if s.vox.enabled { s.vox.preroll_ms } else { 0 };
         delay.set_length((preroll as f64 / 1e3 * link.mic_rate) as usize);
         if let Some(chunk) = &chunk {
-            vox.process(chunk, link.listener.speaker_db());
+            // What is turned down does not reach the microphone either.
+            let speaker_db = link.listener.speaker_db() + if on { gain_to_db(s.duck) } else { 0.0 };
+            vox.process(chunk, speaker_db);
+            link.voice.lock().unwrap().record(chunk, link.mic_rate);
+            let peak = chunk.iter().fold(0f32, |m, v| m.max(v.abs()));
+            meters.0 = meters.0.max(gain_to_db(peak) + s.mic_gain_db);
             delayed.clear();
             delay.process(chunk, &mut delayed);
             pending.extend(&delayed);
@@ -721,22 +784,50 @@ fn transmit(link: TxLink) {
         } else {
             feed = None;
         }
-        // CW: the keyer's tone instead of the microphone.
+        // CW: the keyer's tone instead of the microphone, and the silence between the
+        // elements too.
         let mut cw_on = false;
         if s.cw && !s.digital && !s.tune {
             pending.clear();
             let mut k = link.keyer.lock().unwrap();
             if k.busy() {
-                cw_audio.clear();
-                k.render((link.mic_rate * TUNE_CHUNK_S) as usize, s.drive, &mut cw_audio);
-                pending.extend(&cw_audio);
                 cw_last = Some(Instant::now());
             }
-            link.listener.set_sidetone(k.key_down());
             cw_on = cw_last.is_some_and(|t| t.elapsed() < CW_HANG);
-        } else {
-            link.listener.set_sidetone(false);
+            if cw_on {
+                let (started, made) = cw_clock.get_or_insert((Instant::now(), 0));
+                let due = (started.elapsed().as_secs_f64() * link.mic_rate) as usize;
+                let n = (due - *made).min((link.mic_rate * CW_CATCH_UP_S) as usize);
+                *made = due;
+                cw_audio.clear();
+                k.render(n, 1.0, &mut cw_audio);
+                pending.extend(cw_audio.iter().map(|v| v * s.drive));
+                // The same audio in the speaker, whatever the drive.
+                cw_audio.iter_mut().for_each(|v| *v *= SIDETONE_LEVEL);
+                link.sidetone.push(&cw_audio);
+                if link.sidetone.len() > (link.mic_rate * SIDETONE_QUEUE_S) as usize {
+                    link.sidetone.trim_to((link.mic_rate * SIDETONE_QUEUE_S / 4.0) as usize);
+                }
+            }
         }
+        if !cw_on {
+            cw_clock = None;
+        }
+        // A recorded message instead of the microphone, until it ends or the operator
+        // speaks (PTT).
+        let mut voice_on = false;
+        let recording = {
+            let mut v = link.voice.lock().unwrap();
+            if s.digital || s.cw || s.tune || s.ptt || !s.armed {
+                v.sending = None;
+            } else if let Some(audio) = v.next((link.mic_rate * TUNE_CHUNK_S) as usize, link.mic_rate) {
+                pending.clear();
+                pending.extend(audio);
+                voice_on = true;
+            }
+            v.recording.is_some()
+        };
+        vox_blocked = recording || link.listener.echo().0 || (vox_blocked && vox.keyed());
         // The tune tone keys the transmitter in every mode.
         let keyed = if s.tune {
             true
@@ -745,9 +836,12 @@ fn transmit(link: TxLink) {
         } else if s.cw {
             cw_on
         } else {
-            s.ptt || s.tune || vox.keyed()
+            s.ptt || voice_on || (vox.keyed() && !vox_blocked)
         };
         let state = control.update(Instant::now(), keyed, s.armed, device.is_some(), band);
+        if voice_on && state != TxState::Transmit {
+            link.voice.lock().unwrap().sending = None;
+        }
         if s.tune {
             // The tone replaces the microphone.
             pending.clear();
@@ -789,11 +883,17 @@ fn transmit(link: TxLink) {
                 result = d.set_powered(true).and_then(|_| d.write(&vec![Complex::default(); (link.rate * TX_LEAD_S) as usize]));
                 on = true;
                 error = None;
+                // Switching on took a moment: the CW clock starts now, behind the lead.
+                if cw_on {
+                    cw_clock = Some((Instant::now(), 0));
+                }
             }
             if result.is_ok() && !pending.is_empty() {
                 let audio: Vec<f32> = pending.drain(..).collect();
                 iq.clear();
                 m.process(&audio, 1.0, &mut iq);
+                meters.1 = meters.1.max(m.alc_db);
+                meters.2 = meters.2.max(m.comp_db);
                 link.selfcheck.push_tx(&m.baseband, link.mic_rate);
                 result = d.write(&iq);
                 sent.1 += iq.len();
@@ -826,12 +926,22 @@ fn transmit(link: TxLink) {
             pending.clear();
         }
 
+        // The receiver's sound while transmitting, and the recording of what comes back.
+        link.listener.set_on_air(on);
+        if on {
+            last_on = Some(Instant::now());
+        }
+        let turned_down = last_on.is_some_and(|t| t.elapsed() < DUCK_HANG) && !link.listener.echo().0;
+        link.duck.set(if turned_down { s.duck } else { 1.0 });
+
         let mut st = link.status.lock().unwrap();
         *st = TxStatus {
             state,
             mic_db: vox.level_db,
             vox_keyed: vox.keyed(),
-            alc_db: if on { modulator.as_ref().map_or(0.0, |m| m.alc_db) } else { 0.0 },
+            mic_peak_db: meters.0,
+            alc_db: if on { meters.1 } else { 0.0 },
+            comp_db: if on { meters.2 } else { 0.0 },
             remaining: control.remaining(Instant::now()),
             sent_rate,
             digital_started,
@@ -893,6 +1003,121 @@ mod tests {
         assert!(crate::bandplan::UPLINK_HIGH_HZ - c.tx_lo_hz < reach);
     }
 
+    /// A transmitter that plays what it is given in real time, as a radio does: a queue
+    /// `QUEUE_S` long, silence when it runs dry. Keeps the envelope per millisecond.
+    struct Player {
+        rate: f64,
+        started: Instant,
+        /// When the queued samples run out (s after `started`).
+        end: f64,
+        envelope: Arc<Mutex<Vec<f32>>>,
+    }
+
+    const QUEUE_S: f64 = 0.11;
+
+    impl TxDevice for Player {
+        fn set_frequency(&mut self, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_attenuation(&mut self, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_bandwidth(&mut self, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_powered(&mut self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn write(&mut self, samples: &[Complex<f32>]) -> Result<(), String> {
+            let now = self.started.elapsed().as_secs_f64();
+            self.end = self.end.max(now);
+            {
+                let mut e = self.envelope.lock().unwrap();
+                for z in samples {
+                    let ms = (self.end * 1e3) as usize;
+                    if e.len() <= ms {
+                        e.resize(ms + 1, 0.0);
+                    }
+                    e[ms] = e[ms].max(z.norm());
+                    self.end += 1.0 / self.rate;
+                }
+            }
+            if self.end - now > QUEUE_S {
+                thread::sleep(Duration::from_secs_f64(self.end - now - QUEUE_S));
+            }
+            Ok(())
+        }
+        fn stop(&mut self) {}
+    }
+
+    /// Stretches of key-down and key-up (ms), from the first element to the last.
+    fn elements(envelope: &[f32]) -> Vec<(bool, usize)> {
+        let mut out: Vec<(bool, usize)> = Vec::new();
+        for &v in envelope {
+            let on = v > 0.2;
+            match out.last_mut() {
+                Some(l) if l.0 == on => l.1 += 1,
+                None if !on => {}
+                _ => out.push((on, 1)),
+            }
+        }
+        if out.last().is_some_and(|l| !l.0) {
+            out.pop();
+        }
+        out
+    }
+
+    /// A straight key worked by hand: the gaps go out as long as they were, although the
+    /// radio has a queue of its own. In real time, so it is run alone:
+    /// `cargo test --release --lib hand_keying -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn hand_keying_keeps_its_gaps() {
+        let rate = 0.6e6;
+        let envelope = Arc::new(Mutex::new(Vec::new()));
+        let (dev_tx, devices) = mpsc::sync_channel::<Box<dyn TxDevice>>(1);
+        dev_tx.send(Box::new(Player { rate, started: Instant::now(), end: 0.0, envelope: envelope.clone() })).unwrap();
+        let keyer = Arc::new(Mutex::new(crate::keyer::Keyer::new(audio::RATE, 20.0)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let settings = TxSettings { armed: true, cw: true, ..Default::default() };
+        let link = TxLink {
+            settings: Arc::new(Mutex::new(settings)),
+            status: Arc::default(),
+            devices,
+            mic: None,
+            mic_rate: audio::RATE,
+            listener: Listener::new(ListenSettings { dial_hz: 0.0, mode: Mode::Cw, bandwidth_hz: 500.0, agc: Default::default(), notch: false, audio_rate: audio::RATE, volume: 0.0 }),
+            selfcheck: SelfCheck::default(),
+            digital: Arc::default(),
+            keyer: keyer.clone(),
+            voice: Arc::default(),
+            sidetone: AudioBuffer::default(),
+            duck: Volume::new(1.0),
+            stop: stop.clone(),
+            tx_lo_hz: 2_400.2e6,
+            rate,
+            notify: Arc::new(|| {}),
+        };
+        let t = thread::spawn(move || transmit(link));
+        thread::sleep(Duration::from_millis(100));
+        // Worked 80 ms down, 80 ms up; a busy computer makes it longer, so it is timed.
+        let mut hand = Vec::new();
+        for i in 0..12 {
+            keyer.lock().unwrap().straight = i % 2 == 0;
+            let since = Instant::now();
+            thread::sleep(Duration::from_millis(80));
+            hand.push(since.elapsed().as_millis() as i64);
+        }
+        thread::sleep(Duration::from_millis(300));
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        let e = elements(&envelope.lock().unwrap());
+        println!("by hand {hand:?}\non the air {e:?}");
+        assert_eq!(e.len(), 11, "six elements and the gaps between: {e:?}");
+        // The first element may lose a little while the transmitter switches on.
+        assert!(e[1..].iter().zip(&hand[1..]).all(|(&(_, ms), h)| (ms as i64 - h).abs() <= 25), "{e:?} for {hand:?}");
+    }
+
     /// The whole station on the simulator, without sound devices: transmits with PTT
     /// and checks that the uplink signal comes back on the spectrum.
     /// `cargo test --release --lib station_on_simulator -- --ignored --nocapture`
@@ -902,7 +1127,7 @@ mod tests {
         // QOALL_RATE=1.2e6 tries the low-rate set-up.
         let rate = std::env::var("QOALL_RATE").ok().and_then(|v| v.parse().ok()).unwrap_or(2.4e6);
         let config = StationConfig { microphone: Some("none".into()), speaker: Some("none".into()), ..Default::default() }.with_rate(rate);
-        let listen = ListenSettings { dial_hz: 0.0, mode: Mode::Usb, bandwidth_hz: 2.4e3, audio_rate: 48e3, volume: 1.0 };
+        let listen = ListenSettings { dial_hz: 0.0, mode: Mode::Usb, bandwidth_hz: 2.4e3, agc: Default::default(), notch: false, audio_rate: 48e3, volume: 1.0 };
         let engine = Engine::start(config, listen, TxSettings::default(), 0.5, || {});
         let started = Instant::now();
         let mut frames = 0;
@@ -930,6 +1155,7 @@ mod tests {
             tx.tune = true;
         }
         engine.selfcheck.set_expected(Some(dial - lo - correction));
+        engine.selfcheck.set_beacon(Some(crate::bandplan::BEACONS_HZ[1] - lo - correction));
         let tone_if = dial + TUNE_HZ + crate::sim::TX_ERROR_HZ - lo - correction;
         *engine.view.lock().unwrap() = View { offset_hz: tone_if - engine.config.center_if(), span_hz: 12e3 };
         let started = Instant::now();
@@ -951,6 +1177,24 @@ mod tests {
         assert!(peak.1 - median > 20.0 && (at - tone_if).abs() < 60.0);
         assert_eq!(engine.tx_status.lock().unwrap().state, TxState::Transmit);
 
+        // The strength over the middle beacon, and again with 10 dB less.
+        let strength = || {
+            let started = Instant::now();
+            loop {
+                if let Some(p) = engine.selfcheck.power() {
+                    return p.over_beacon_db;
+                }
+                assert!(started.elapsed() < Duration::from_secs(8), "no strength reading");
+                let _ = engine.events.recv_timeout(Duration::from_millis(200));
+            }
+        };
+        let first = strength();
+        engine.tx.lock().unwrap().attenuation_db += 10.0;
+        engine.selfcheck.power_changed();
+        let second = strength();
+        println!("over the beacon: {first:.1} dB, then {second:.1} dB");
+        assert!((first - second - 10.0).abs() < 1.0);
+
         // End of the transmission: the self check measures the transmitter's error.
         engine.tx.lock().unwrap().tune = false;
         let started = Instant::now();
@@ -969,7 +1213,7 @@ mod tests {
     fn digital_on_simulator() {
         use crate::ft8::{FT8, encode};
         let config = StationConfig { microphone: Some("none".into()), speaker: Some("none".into()), ..Default::default() }.with_rate(0.6e6);
-        let listen = ListenSettings { dial_hz: 0.0, mode: Mode::Usb, bandwidth_hz: 2.4e3, audio_rate: 48e3, volume: 1.0 };
+        let listen = ListenSettings { dial_hz: 0.0, mode: Mode::Usb, bandwidth_hz: 2.4e3, agc: Default::default(), notch: false, audio_rate: 48e3, volume: 1.0 };
         let engine = Engine::start(config, listen, TxSettings::default(), 0.5, || {});
         // Wait for the beacon lock, then put FT8 on its dial.
         let started = Instant::now();
@@ -1014,7 +1258,7 @@ mod tests {
     #[ignore]
     fn cw_on_simulator() {
         let config = StationConfig { microphone: Some("none".into()), speaker: Some("none".into()), ..Default::default() }.with_rate(0.6e6);
-        let listen = ListenSettings { dial_hz: 0.0, mode: Mode::Cw, bandwidth_hz: 500.0, audio_rate: 48e3, volume: 0.0 };
+        let listen = ListenSettings { dial_hz: 0.0, mode: Mode::Cw, bandwidth_hz: 500.0, agc: Default::default(), notch: false, audio_rate: 48e3, volume: 0.0 };
         let engine = Engine::start(config, listen, TxSettings::default(), 0.0, || {});
         let started = Instant::now();
         while engine.correction().is_none() && started.elapsed() < Duration::from_secs(10) {

@@ -56,6 +56,10 @@ pub struct LogPanel {
     status: String,
     /// Set when the log changed here (the window reloads the worked stations).
     pub changed: bool,
+    /// Contacts entered here, for the programs that follow the log.
+    pub added: Vec<Record>,
+    /// Shown as one line: the last contact.
+    pub folded: bool,
 }
 
 fn now_utc() -> f64 {
@@ -124,6 +128,11 @@ fn default_report(mode: &str) -> &'static str {
     }
 }
 
+/// How far the station was ("2092 km"), when both locators are known.
+fn distance(r: &Record, my_grid: &str) -> String {
+    r.get("GRIDSQUARE").and_then(|g| qo_all::geo::distance_km(my_grid, g)).map_or(String::new(), |d| format!("{d:.0} km"))
+}
+
 impl LogPanel {
     pub fn new(path: PathBuf) -> Self {
         let mut p = Self {
@@ -137,6 +146,8 @@ impl LogPanel {
             backed_up: false,
             status: String::new(),
             changed: false,
+            added: Vec::new(),
+            folded: false,
         };
         p.reload();
         p
@@ -150,6 +161,19 @@ impl LogPanel {
             self.editing = None;
             self.reload();
         }
+    }
+
+    /// Whether one line is enough now: folded, and no contact being entered.
+    pub fn one_line(&self) -> bool {
+        self.folded && self.editing.is_none()
+    }
+
+    /// The last contact in a line.
+    fn last_line(&self, my_grid: &str) -> Option<String> {
+        let r = self.log.records.last()?;
+        let g = |k: &str| r.get(k).unwrap_or_default();
+        let line = format!("{} {}  {}  {}  {}/{}  {} {}", show_date(g("QSO_DATE")), show_time(g("TIME_ON")), g("CALL"), r.mode(), g("RST_SENT"), g("RST_RCVD"), g("NAME"), g("GRIDSQUARE"));
+        Some(format!("{}  {}", line.trim_end(), distance(r, my_grid)).trim_end().to_string())
     }
 
     fn reload(&mut self) {
@@ -251,7 +275,10 @@ impl LogPanel {
                 r.set("STATION_CALLSIGN", st.my_call);
                 r.set("MY_GRIDSQUARE", st.my_grid);
                 match append_record(&self.path, &r) {
-                    Ok(()) => self.status = format!("{} {}", t("Logged", "Loglandı:"), r.get("CALL").unwrap_or_default()),
+                    Ok(()) => {
+                        self.status = format!("{} {}", t("Logged", "Loglandı:"), r.get("CALL").unwrap_or_default());
+                        self.added.push(r);
+                    }
                     Err(e) => {
                         self.status = e;
                         return false;
@@ -311,6 +338,10 @@ impl LogPanel {
             return;
         }
         ui.horizontal(|ui| {
+            let (arrow, tip) = if self.folded { ("⏵", t("Open the log", "Logu aç")) } else { ("⏷", t("Fold the log into one line", "Logu tek satıra indir")) };
+            if ui::choice_response(ui, arrow, false, BLUE()).on_hover_text(tip).clicked() {
+                self.folded = !self.folded;
+            }
             ui::caption(ui, format!("LOG · {} QSO", self.log.records.len()), BLUE());
             if ui::choice(ui, t("New QSO", "Yeni QSO"), false, GOOD()) {
                 let (date, time) = now_form();
@@ -318,18 +349,26 @@ impl LogPanel {
                 self.editing = Some((Editing::New, Form { date, time, mode: st.mode.to_string(), sent: rpt.clone(), rcvd: rpt, ..Form::default() }));
                 self.status.clear();
             }
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(110.0).hint_text(t("search call", "çağrı ara")));
+            if !self.folded {
+                ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(110.0).hint_text(t("search call", "çağrı ara")));
+            }
             if !self.status.is_empty() {
                 ui.label(RichText::new(&self.status).size(11.0).color(TX()));
             }
+            if self.folded && let Some(line) = self.last_line(st.my_grid) {
+                ui.add(egui::Label::new(RichText::new(line).monospace().size(12.0).color(TEXT())).truncate());
+            }
         });
+        if self.folded {
+            return;
+        }
         let filter = self.filter.trim().to_ascii_uppercase();
         let shown: Vec<usize> =
             (0..self.log.records.len()).filter(|&i| filter.is_empty() || self.log.records[i].get("CALL").unwrap_or_default().to_ascii_uppercase().contains(&filter)).collect();
         let mut picked = None;
-        let widths = [86.0, 46.0, 96.0, 44.0, 44.0, 44.0, 110.0, 64.0];
-        let head = [t("Date", "Tarih"), "UTC", t("Call", "Çağrı"), t("Mode", "Mod"), t("Sent", "Ver."), t("Rcvd", "Alı."), t("Name", "İsim"), t("Locator", "Lokatör")];
-        let row = |ui: &mut egui::Ui, cells: [String; 8], strong: bool| {
+        let widths = [86.0, 46.0, 96.0, 44.0, 44.0, 44.0, 110.0, 64.0, 70.0];
+        let head = [t("Date", "Tarih"), "UTC", t("Call", "Çağrı"), t("Mode", "Mod"), t("Sent", "Ver."), t("Rcvd", "Alı."), t("Name", "İsim"), t("Locator", "Lokatör"), t("Distance", "Uzaklık")];
+        let row = |ui: &mut egui::Ui, cells: [String; 9], strong: bool| {
             let mut resp: Option<egui::Response> = None;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -358,6 +397,7 @@ impl LogPanel {
                     r.get("RST_RCVD").unwrap_or_default().to_string(),
                     r.get("NAME").unwrap_or_default().to_string(),
                     r.get("GRIDSQUARE").unwrap_or_default().to_string(),
+                    distance(r, st.my_grid),
                 ];
                 let resp = row(ui, cells, false).on_hover_text(t("Double click: correct", "Çift tık: düzelt"));
                 if resp.double_clicked() {
@@ -483,6 +523,9 @@ mod tests {
         assert_eq!(p.log.records.len(), 1);
         let r = &p.log.records[0];
         assert_eq!((r.get("CALL"), r.get("GRIDSQUARE"), r.get("TIME_ON"), r.get("SAT_NAME")), (Some("DL1ABC"), Some("JO62"), Some("1405"), Some("QO-100")));
+        assert_eq!(p.last_line("KM47").as_deref(), Some("2026-11-09 14:05  DL1ABC  SSB  59/57  Hans JO62  2079 km"));
+        assert!(p.last_line("").unwrap().ends_with("JO62"));
+        assert_eq!(p.added.len(), 1);
         // Correct it: the name and the report.
         let mut f2 = LogPanel::form_of(r);
         f2.name = "Hans-Peter".into();

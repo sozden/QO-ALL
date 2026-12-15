@@ -19,10 +19,10 @@ use num_complex::Complex;
 fn buffer_samples(rate: f64) -> usize {
     ((rate * 0.04) as usize).next_power_of_two().clamp(16_384, 1 << 20)
 }
-/// Samples per transmit transfer: about 10 ms. The device queues four of them, so short
-/// transfers keep the delay of the voice low.
+/// Samples per transmit transfer: 10 to 20 ms, whatever the rate. A part-filled one
+/// waits here, so short transfers leave more of the delay as reserve against jitter.
 fn tx_buffer_samples(rate: f64) -> usize {
-    ((rate * 0.01) as usize).next_power_of_two().clamp(16_384, 1 << 18)
+    ((rate * 0.01) as usize).next_power_of_two().clamp(8_192, 1 << 18)
 }
 /// The AD9361 ADC is 12-bit; samples arrive in the ±2048 range.
 const FULL_SCALE: f32 = 2048.0;
@@ -744,7 +744,9 @@ mod tests {
 
     #[test]
     fn buffer_sizes() {
+        // The same 13.7 ms at both rates.
         assert_eq!(tx_buffer_samples(2.4e6), 32_768);
+        assert_eq!(tx_buffer_samples(0.6e6), 8_192);
         assert_eq!(buffer_samples(2.4e6), 131_072);
     }
 

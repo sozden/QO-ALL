@@ -536,6 +536,33 @@ pub mod tests {
         }
     }
 
+    /// How late a transmission can start, its beginning left out, and still decode.
+    #[test]
+    #[ignore]
+    fn late_start() {
+        for p in [&FT8, &FT4] {
+            let text = "TA4SO DL1ABC R-07";
+            for snr in [10.0, 0.0, -6.0, -10.0, -14.0] {
+                let mut line = format!("{} {snr:>4} dB:", p.name);
+                let steps = if p.name == "FT8" { 20 } else { 10 };
+                for step in 0..=steps {
+                    let late = step as f64 * if p.name == "FT8" { 0.5 } else { 0.25 };
+                    let mut ok = 0;
+                    for seed in 0..6u32 {
+                        let mut sig = vec![Complex::default(); slot_samples(p)];
+                        add_drifting(p, &mut sig, text, 300.0, 0.5, amplitude_at(p, snr), 0.0);
+                        let cut = ((p.early_s + 0.5 + late) * p.rate) as usize;
+                        sig[..cut].iter_mut().for_each(|z| *z = Complex::default());
+                        let x: Vec<_> = noise(slot_samples(p), 1.0, 100 + seed).iter().zip(&sig).map(|(a, b)| a + b).collect();
+                        ok += decode_slot(p, &x, -1400.0, 1400.0, &mut CallBook::default()).iter().any(|d| d.text == text) as u32;
+                    }
+                    line += &format!(" {late}:{ok}");
+                }
+                println!("{line}");
+            }
+        }
+    }
+
     #[test]
     fn ft8_decodes_several_signals_in_noise() {
         check(

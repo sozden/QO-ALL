@@ -153,6 +153,43 @@ impl Volume {
     }
 }
 
+/// What the speaker plays: the received audio and, on top of it, the CW sidetone, which
+/// has a short queue of its own so that it follows the key at once.
+#[derive(Clone)]
+pub struct Playback {
+    pub received: AudioBuffer,
+    pub sidetone: AudioBuffer,
+    pub volume: Volume,
+    /// Factor on the received audio alone (turned down while transmitting).
+    pub duck: Volume,
+}
+
+/// Audio queued before the sidetone starts (s): rides out the jitter of its making.
+const SIDETONE_PRIME_S: f64 = 0.008;
+/// Time the received audio takes to be turned down or up (s): no clicks.
+const DUCK_S: f64 = 0.01;
+
+impl Playback {
+    pub fn new(volume: f32) -> Self {
+        let sidetone = AudioBuffer::default();
+        sidetone.set_prime((RATE * SIDETONE_PRIME_S) as usize);
+        Self { received: AudioBuffer::default(), sidetone, volume: Volume::new(volume), duck: Volume::new(1.0) }
+    }
+
+    /// Fills `out` with what is heard; `duck` is the factor reached so far.
+    fn fill(&self, out: &mut [f32], side: &mut Vec<f32>, duck: &mut f32) {
+        self.received.pop_into(out);
+        side.resize(out.len(), 0.0);
+        self.sidetone.pop_into(side);
+        let target = self.duck.get();
+        let k = (1.0 / (DUCK_S * RATE)) as f32;
+        for (v, &s) in out.iter_mut().zip(side.iter()) {
+            *duck += (target - *duck) * k;
+            *v = *v * *duck + s;
+        }
+    }
+}
+
 /// An open playback stream; playing stops when it is dropped.
 pub struct AudioOutput {
     _stream: cpal::Stream,
@@ -160,8 +197,8 @@ pub struct AudioOutput {
     pub name: String,
 }
 
-/// Opens `device_id` (or the system's default device) and plays from `buffer`.
-pub fn open(device_id: Option<&str>, buffer: AudioBuffer, volume: Volume) -> Result<AudioOutput, String> {
+/// Opens `device_id` (or the system's default device) and plays `playback`.
+pub fn open(device_id: Option<&str>, playback: Playback) -> Result<AudioOutput, String> {
     let host = cpal::default_host();
     let device = match device_id {
         Some(id) => {
@@ -174,10 +211,10 @@ pub fn open(device_id: Option<&str>, buffer: AudioBuffer, volume: Volume) -> Res
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let config = supported.config();
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => build::<f32>(&device, config.clone(), buffer, volume),
-        SampleFormat::I16 => build::<i16>(&device, config.clone(), buffer, volume),
-        SampleFormat::U16 => build::<u16>(&device, config.clone(), buffer, volume),
-        SampleFormat::I32 => build::<i32>(&device, config.clone(), buffer, volume),
+        SampleFormat::F32 => build::<f32>(&device, config.clone(), playback),
+        SampleFormat::I16 => build::<i16>(&device, config.clone(), playback),
+        SampleFormat::U16 => build::<u16>(&device, config.clone(), playback),
+        SampleFormat::I32 => build::<i32>(&device, config.clone(), playback),
         other => return Err(format!("unsupported sample format {other:?}")),
     }?;
     stream.play().map_err(|e| e.to_string())?;
@@ -187,12 +224,12 @@ pub fn open(device_id: Option<&str>, buffer: AudioBuffer, volume: Volume) -> Res
 fn build<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    buffer: AudioBuffer,
-    volume: Volume,
+    playback: Playback,
 ) -> Result<cpal::Stream, String> {
     let channels = config.channels.max(1) as usize;
     let mut resampler = Resampler::new(RATE, config.sample_rate as f64);
     let (mut mono, mut chunk, mut made) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut side, mut duck) = (Vec::new(), 1.0f32);
     device
         .build_output_stream(
             config,
@@ -200,20 +237,20 @@ fn build<T: SizedSample + FromSample<f32>>(
                 let n = data.len() / channels;
                 if resampler.is_identity() {
                     mono.resize(n, 0.0);
-                    buffer.pop_into(&mut mono);
+                    playback.fill(&mut mono, &mut side, &mut duck);
                 } else {
                     // Station audio in until enough comes out; the rest waits for the
                     // next call.
                     while made.len() < n {
                         let want = (((n - made.len()) as f64 * resampler.step).ceil() as usize).max(1);
                         chunk.resize(want, 0.0);
-                        buffer.pop_into(&mut chunk);
+                        playback.fill(&mut chunk, &mut side, &mut duck);
                         resampler.push(&chunk, &mut made);
                     }
                     mono.clear();
                     mono.extend(made.drain(..n));
                 }
-                let gain = volume.get();
+                let gain = playback.volume.get();
                 for (frame, &v) in data.chunks_exact_mut(channels).zip(&mono) {
                     let s = T::from_sample((v * gain).clamp(-1.0, 1.0));
                     frame.fill(s);
@@ -317,6 +354,21 @@ mod tests {
         let mut out = [9.0; 1];
         b.pop_into(&mut out);
         assert_eq!(out, [0.0], "after an underrun playback waits to prime again");
+    }
+
+    #[test]
+    fn the_sidetone_is_heard_while_the_receiver_is_silenced() {
+        let p = Playback::new(1.0);
+        p.received.push(&[0.5; 9_600]);
+        p.sidetone.push(&[0.2; 4_800]);
+        p.duck.set(0.0);
+        let (mut side, mut duck) = (Vec::new(), 1.0);
+        let mut out = vec![0.0; 9_600];
+        for block in out.chunks_mut(480) {
+            p.fill(block, &mut side, &mut duck);
+        }
+        assert!(out[0] > 0.65, "turned down without a click: {}", out[0]);
+        assert!((out[4_700] - 0.2).abs() < 0.01 && out[9_000].abs() < 0.01);
     }
 
     #[test]

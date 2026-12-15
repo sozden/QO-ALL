@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.8.0 — 2026-12-15
+
+- **CW keyed by hand keeps its gaps**: with a straight key the silence between the
+  elements was not sent to the radio, whose queue then ran them together (80 ms down and
+  80 ms up could go out as 141 and 19 ms). The keyer now runs by the clock and sends the
+  gaps too. A short touch of a paddle is no longer lost while the transmitter switches on.
+- **Sidetone without the delay**: it has its own short queue to the speaker instead of
+  riding on the received audio, which is some 0.12 s behind.
+- **Less delay on the way out**: CW waits behind 50 ms of queue instead of a full one; at
+  0.6 MS/s the transfers to the radio are half as long (13.7 ms, as at 2.4 MS/s).
+- **Levels on the transmit display**: microphone peaks (while receiving too), ALC,
+  compressor and the time left before the time-out.
+- **Receiver while transmitting**: full, low (−15 dB) or mute. The sidetone stays.
+- **Last echo**: the last transmission as it came back from the satellite (its last 10 s)
+  can be played back. VOX ignores it.
+- **Receive filter** 1.5–3 kHz in SSB and 100–1200 Hz in CW, and **AGC** fast, medium or
+  slow.
+- **Waterfall contrast** and a slowly falling **peak trace** on the spectrum, set in the
+  waterfall's corner; the waterfall already drawn changes with them and with the theme.
+- **The log folds into one line** with the last contact; entering a new one opens it.
+- **Decoder card in SSB and CW**: the FT8/FT4 messages in the colours of the band
+  activity. A double click goes to that mode with the station picked (nothing is sent
+  until Tx is enabled).
+- **Strength against the beacon**: while transmitting (full duplex) the own signal on the
+  downlink is measured against the middle beacon and shown as BCN on the transmit
+  display. Stronger than the beacon is told, with a button that takes the power down by
+  as much; nothing is changed by itself.
+- **Recorded voice messages**: three, up to 30 s each, recorded from the microphone and
+  sent with a click (e.g. a CQ). PTT or Escape ends one. Without TX a click plays it.
+- **Automatic notch** for steady whistles in SSB.
+- **Other programs** (off unless switched on in the settings, this computer only):
+  rigctld for loggers and other Hamlib programs (frequency, mode, split, and PTT only
+  while TX is enabled), and WSJT-X's UDP messages for GridTracker, JTAlert and loggers.
+- **Distance** in the log and beside calls with a locator in FT8/FT4, and the **dish's
+  azimuth, elevation and LNB skew** for the station's locator in the settings.
+- FT8/FT4 and PTT go on while the window is minimised.
+- **CQ after a contact**: a contact that came from our own CQ is followed by a few more
+  CQs (3, set beside "CQ in 2nd slot"; 0 stops at once), in the same slots. A caller
+  meanwhile is answered.
+- **Too late for the slot** is said under the messages: an answer starts in the own slot
+  under way only within its first 4.8 s in FT8 (2.1 s in FT4). Measured: with more of the
+  beginning cut off the message no longer decodes at the other end (FT8 at 5 s not at
+  all), so later picks go in the next own slot.
+- The ring around PTT shows the time left before the time-out; the MHz digits are
+  fainter; the frequencies at the edges of the axis are whole and the dBm figures no
+  longer crowd in a low spectrum.
+
 ## 0.7.1 — 2026-11-13
 
 - **Calls with a prefix in FT8/FT4**: a station such as C9/ZS6WAB can be answered. Its
