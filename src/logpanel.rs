@@ -1,10 +1,10 @@
-//! The log window: the contacts of the ADIF file, newest at the bottom, a form for
-//! entering SSB and CW contacts by hand, and a double click on a row to correct it.
+//! The log: the contacts of the ADIF file, newest at the bottom, a dialogue for entering
+//! SSB and CW contacts by hand, and a double click on a row to correct it.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, RichText, Sense, vec2};
+use eframe::egui::{self, Align2, RichText, vec2};
 
 use qo_all::adif::{Log, Record, append_record};
 
@@ -163,9 +163,12 @@ impl LogPanel {
         }
     }
 
-    /// Whether one line is enough now: folded, and no contact being entered.
-    pub fn one_line(&self) -> bool {
-        self.folded && self.editing.is_none()
+    /// Opens the dialogue for a new contact, made in `mode` just now.
+    pub fn new_contact(&mut self, mode: &str) {
+        let (date, time) = now_form();
+        let rpt = default_report(mode).to_string();
+        self.editing = Some((Editing::New, Form { date, time, mode: mode.to_string(), sent: rpt.clone(), rcvd: rpt, ..Form::default() }));
+        self.status.clear();
     }
 
     /// The last contact in a line.
@@ -330,155 +333,151 @@ impl LogPanel {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, st: &Station, tr: bool) {
+    /// The log in a pane of `size`. Where it `folds`, a key makes it one line with the
+    /// last contact.
+    pub fn ui(&mut self, ui: &mut egui::Ui, size: egui::Vec2, st: &Station, folds: bool, tr: bool) {
         let t = |en: &'static str, tr_: &'static str| if tr { tr_ } else { en };
         self.follow_file();
-        if let Some((which, mut form)) = self.editing.clone() {
-            self.form_ui(ui, which, &mut form, st, tr);
-            return;
+        if let Some((which, form)) = self.editing.clone() {
+            self.form_ui(ui.ctx(), which, form, st, tr);
         }
-        ui.horizontal(|ui| {
-            let (arrow, tip) = if self.folded { ("⏵", t("Open the log", "Logu aç")) } else { ("⏷", t("Fold the log into one line", "Logu tek satıra indir")) };
-            if ui::choice_response(ui, arrow, false, BLUE()).on_hover_text(tip).clicked() {
-                self.folded = !self.folded;
+        let folded = folds && self.folded;
+        let (mut head, mut body) = ui::pane(ui, size, 0.0);
+        ui::title(&mut head, format!("Log, {} QSO", self.log.records.len()));
+        if folded && let Some(line) = self.last_line(st.my_grid) {
+            let width = (head.available_width() - 190.0).max(60.0);
+            head.add_sized(vec2(width, 18.0), egui::Label::new(RichText::new(line).color(MUTED())).truncate());
+        }
+        head.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if folds {
+                let label = if self.folded { t("Open", "Aç") } else { t("Fold", "Kapat") };
+                if ui::small_key(ui, label, false).clicked() {
+                    self.folded = !self.folded;
+                }
             }
-            ui::caption(ui, format!("LOG · {} QSO", self.log.records.len()), BLUE());
-            if ui::choice(ui, t("New QSO", "Yeni QSO"), false, GOOD()) {
-                let (date, time) = now_form();
-                let rpt = default_report(st.mode).to_string();
-                self.editing = Some((Editing::New, Form { date, time, mode: st.mode.to_string(), sent: rpt.clone(), rcvd: rpt, ..Form::default() }));
-                self.status.clear();
+            if ui::small_key(ui, t("New QSO", "Yeni QSO"), false).clicked() {
+                self.new_contact(st.mode);
             }
-            if !self.folded {
-                ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(110.0).hint_text(t("search call", "çağrı ara")));
-            }
-            if !self.status.is_empty() {
-                ui.label(RichText::new(&self.status).size(11.0).color(TX()));
-            }
-            if self.folded && let Some(line) = self.last_line(st.my_grid) {
-                ui.add(egui::Label::new(RichText::new(line).monospace().size(12.0).color(TEXT())).truncate());
+            if !folded {
+                ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(84.0).margin(vec2(5.0, 1.0)).hint_text(t("search", "ara")));
+                if self.editing.is_none() && !self.status.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&self.status).color(TX())).truncate());
+                }
             }
         });
-        if self.folded {
+        if folded {
             return;
         }
         let filter = self.filter.trim().to_ascii_uppercase();
         let shown: Vec<usize> =
             (0..self.log.records.len()).filter(|&i| filter.is_empty() || self.log.records[i].get("CALL").unwrap_or_default().to_ascii_uppercase().contains(&filter)).collect();
-        let mut picked = None;
-        let widths = [86.0, 46.0, 96.0, 44.0, 44.0, 44.0, 110.0, 64.0, 70.0];
-        let head = [t("Date", "Tarih"), "UTC", t("Call", "Çağrı"), t("Mode", "Mod"), t("Sent", "Ver."), t("Rcvd", "Alı."), t("Name", "İsim"), t("Locator", "Lokatör"), t("Distance", "Uzaklık")];
-        let row = |ui: &mut egui::Ui, cells: [String; 9], strong: bool| {
-            let mut resp: Option<egui::Response> = None;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (cell, w) in cells.iter().zip(widths) {
-                    let text = RichText::new(cell).monospace().size(12.0).color(if strong { MUTED() } else { TEXT() });
-                    let r = ui.add_sized(vec2(w, 16.0), egui::Label::new(text).truncate().sense(Sense::click()).selectable(false));
-                    resp = Some(match resp.take() {
-                        Some(p) => p.union(r),
-                        None => r,
-                    });
-                }
-            });
-            resp.expect("cells")
-        };
-        row(ui, head.map(str::to_string), true);
-        egui::ScrollArea::vertical().id_salt("log_rows").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            for &i in &shown {
-                let r = &self.log.records[i];
-                let cells = [
-                    show_date(r.get("QSO_DATE").unwrap_or_default()),
-                    show_time(r.get("TIME_ON").unwrap_or_default()),
-                    r.get("CALL").unwrap_or_default().to_string(),
+        let col = |head, width, right, drop| ui::Col { head, width, right, drop };
+        let cols = [
+            col(t("Date", "Tarih"), 78.0, false, 0),
+            col("UTC", 44.0, false, 0),
+            col(t("Call", "Çağrı"), 78.0, false, 0),
+            col(t("Mode", "Mod"), 42.0, false, 0),
+            col(t("Sent", "Ver."), 40.0, false, 0),
+            col(t("Rcvd", "Alı."), 40.0, false, 0),
+            col(t("Name", "İsim"), -70.0, false, 0),
+            col(t("Locator", "Lokatör"), 62.0, false, 2),
+            col("km", 46.0, true, 1),
+        ];
+        let row = |k: usize| {
+            let r = &self.log.records[shown[k]];
+            let g = |key: &str| r.get(key).unwrap_or_default().to_string();
+            ui::Row {
+                cells: vec![
+                    show_date(&g("QSO_DATE")),
+                    show_time(&g("TIME_ON")),
+                    g("CALL"),
                     r.mode(),
-                    r.get("RST_SENT").unwrap_or_default().to_string(),
-                    r.get("RST_RCVD").unwrap_or_default().to_string(),
-                    r.get("NAME").unwrap_or_default().to_string(),
-                    r.get("GRIDSQUARE").unwrap_or_default().to_string(),
-                    distance(r, st.my_grid),
-                ];
-                let resp = row(ui, cells, false).on_hover_text(t("Double click: correct", "Çift tık: düzelt"));
-                if resp.double_clicked() {
-                    picked = Some(i);
-                }
+                    g("RST_SENT").replace('-', "−"),
+                    g("RST_RCVD").replace('-', "−"),
+                    g("NAME"),
+                    g("GRIDSQUARE"),
+                    distance(r, st.my_grid).trim_end_matches(" km").to_string(),
+                ],
+                fg: TEXT(),
+                bg: None,
+                rule: false,
             }
-        });
-        if let Some(i) = picked {
+        };
+        if let Some(k) = ui::table(&mut body, "log_rows", &cols, shown.len(), row, t("Double click: correct", "Çift tık: düzelt")) {
+            let i = shown[k];
             self.editing = Some((Editing::Record(i), Self::form_of(&self.log.records[i])));
             self.delete_asked = false;
             self.status.clear();
         }
     }
 
-    fn form_ui(&mut self, ui: &mut egui::Ui, which: Editing, form: &mut Form, st: &Station, tr: bool) {
+    /// The dialogue for a new contact or a correction.
+    fn form_ui(&mut self, ctx: &egui::Context, which: Editing, mut form: Form, st: &Station, tr: bool) {
         let t = |en: &'static str, tr_: &'static str| if tr { tr_ } else { en };
         let title = match which {
-            Editing::New => t("NEW QSO", "YENİ QSO"),
-            Editing::Record(_) => t("CORRECT QSO", "QSO DÜZELT"),
+            Editing::New => t("New QSO", "Yeni QSO"),
+            Editing::Record(_) => t("Correct QSO", "QSO düzelt"),
         };
-        ui::caption(ui, title, GOOD());
-        // Two rows, so it fits the log's strip at the bottom of the window.
-        // Large fields with a large font: easy to type into during a QSO.
-        egui::Grid::new("log_form").num_columns(8).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
-            let field = |ui: &mut egui::Ui, label: &str, value: &mut String, w: f32| {
-                ui.label(RichText::new(label).size(14.0).color(MUTED()));
-                // Fixed size: an empty field in a grid would otherwise shrink.
-                ui.add_sized(
-                    vec2(w, 34.0),
-                    egui::TextEdit::singleline(value).font(egui::FontId::proportional(18.0)).margin(vec2(8.0, 6.0)).desired_width(w),
-                );
-            };
-            field(ui, t("Call", "Çağrı"), &mut form.call, 190.0);
-            field(ui, t("Name", "İsim"), &mut form.name, 230.0);
-            field(ui, t("Date", "Tarih"), &mut form.date, 150.0);
-            field(ui, "UTC", &mut form.time, 100.0);
-            ui.end_row();
-            field(ui, t("Sent", "Verilen"), &mut form.sent, 190.0);
-            field(ui, t("Rcvd", "Alınan"), &mut form.rcvd, 230.0);
-            ui.label(RichText::new(t("Mode", "Mod")).size(14.0).color(MUTED()));
-            egui::ComboBox::from_id_salt("log_mode")
-                .selected_text(RichText::new(&form.mode).size(18.0))
-                .width(150.0)
-                .height(240.0)
-                .show_ui(ui, |ui| {
+        let (mut open, mut done) = (true, false);
+        egui::Window::new(title).id(egui::Id::new("qso_form")).collapsible(false).resizable(false).open(&mut open).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            // Large fields with a large font: easy to type into during a QSO.
+            egui::Grid::new("log_form").num_columns(4).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+                let field = |ui: &mut egui::Ui, label: &str, value: &mut String, w: f32| {
+                    ui.label(RichText::new(label).size(13.5));
+                    // Fixed size: an empty field in a grid would otherwise shrink.
+                    ui.add_sized(
+                        vec2(w, 32.0),
+                        egui::TextEdit::singleline(value).font(egui::FontId::proportional(17.0)).margin(vec2(8.0, 5.0)).desired_width(w),
+                    );
+                };
+                field(ui, t("Call", "Çağrı"), &mut form.call, 190.0);
+                field(ui, t("Name", "İsim"), &mut form.name, 190.0);
+                ui.end_row();
+                field(ui, t("Sent", "Verilen"), &mut form.sent, 190.0);
+                field(ui, t("Received", "Alınan"), &mut form.rcvd, 190.0);
+                ui.end_row();
+                field(ui, t("Date", "Tarih"), &mut form.date, 190.0);
+                field(ui, "UTC", &mut form.time, 190.0);
+                ui.end_row();
+                ui.label(RichText::new(t("Mode", "Mod")).size(13.5));
+                egui::ComboBox::from_id_salt("log_mode").selected_text(RichText::new(&form.mode).size(16.0)).width(182.0).height(240.0).show_ui(ui, |ui| {
                     for m in ["SSB", "CW", "FT8", "FT4"] {
                         ui.selectable_value(&mut form.mode, m.to_string(), RichText::new(m).size(16.0));
                     }
                 });
-            field(ui, t("Locator", "Lokatör"), &mut form.grid, 100.0);
-            ui.end_row();
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui::choice(ui, t("Save", "Kaydet"), false, GOOD()) && self.save_form(which, form, st, tr) {
-                self.editing = None;
-                return;
-            }
-            if ui::choice(ui, t("Cancel", "Vazgeç"), false, MUTED()) {
-                self.editing = None;
-                self.status.clear();
-                return;
-            }
-            if let Editing::Record(i) = which {
-                let label = if self.delete_asked { t("Delete for good?", "Kesin silinsin mi?") } else { t("Delete", "Sil") };
-                if ui::choice(ui, label, self.delete_asked, ALERT()) {
-                    if self.delete_asked {
-                        self.delete(i, tr);
-                        self.editing = None;
-                        return;
+                field(ui, t("Locator", "Lokatör"), &mut form.grid, 190.0);
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if let Editing::Record(i) = which {
+                    let label = if self.delete_asked { t("Delete for good?", "Kesin silinsin mi?") } else { t("Delete", "Sil") };
+                    if ui::choice(ui, label, self.delete_asked, ALERT()) {
+                        if self.delete_asked {
+                            self.delete(i, tr);
+                            done = true;
+                        }
+                        self.delete_asked = true;
                     }
-                    self.delete_asked = true;
                 }
-            }
-            if !self.status.is_empty() {
-                ui.label(RichText::new(&self.status).size(11.0).color(TX()));
-            }
+                if !self.status.is_empty() {
+                    ui.label(RichText::new(&self.status).color(TX()));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui::key(ui, t("Save", "Kaydet"), true, LIT(), vec2(96.0, 28.0)).clicked() && self.save_form(which, &form, st, tr) {
+                        done = true;
+                    }
+                    if ui::key(ui, t("Cancel", "Vazgeç"), false, LIT(), vec2(96.0, 28.0)).clicked() {
+                        self.status.clear();
+                        done = true;
+                    }
+                });
+            });
         });
-        if let Some((_, f)) = self.editing.as_mut() {
-            *f = form.clone();
+        if !open {
+            self.status.clear();
         }
+        self.editing = (open && !done).then_some((which, form));
     }
 }
 

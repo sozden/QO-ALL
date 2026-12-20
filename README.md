@@ -6,15 +6,15 @@ Full-duplex SSB, CW and FT8/FT4 transceiver for the narrow-band transponder of t
 (Es'hail-2) geostationary satellite. Listen on 10 GHz and transmit on 2.4 GHz at the same
 time with one ADALM-Pluto (or a similar AD936x radio over Ethernet or USB).
 
-**Status: 0.8.0.** SSB, FT8, the beacon lock and the automatic uplink correction are in
+**Status: 0.9.0.** SSB, FT8, the beacon lock and the automatic uplink correction are in
 use on the air with a Pluto on Ethernet; CW sending is new.
 Windows (64-bit and 32-bit) and Linux (x86-64) packages.
 Reports are welcome in the [issues](https://github.com/sozden/QO-ALL/issues). See the
 [changelog](CHANGELOG.md) for what is in it and the known issues.
 
-![Night theme: S-meter, band plan, FT8 decodes, log](docs/screenshot-night.webp)
+![Dark theme, FT8: receiver left, transmitter right, spectrum, decodes and log](docs/screenshot-night.webp)
 
-![Paper theme: S-meter, band plan, FT8 decodes, log](docs/screenshot-paper.webp)
+![Light theme, SSB zoomed in, the whole band in the strip above the spectrum](docs/screenshot-paper.webp)
 
 ## Trying it
 
@@ -38,6 +38,7 @@ narrow-band uplink, never on the beacons.
 
 - Spectrum and waterfall of the whole transponder (10489.500–10490.000 MHz); click a
   signal to listen (USB, CW), with automatic or manual lock; RIT and XIT
+- Zoomed in, the **whole band stays in a strip** above the spectrum; a click goes there
 - Transmit on the listened frequency, or with a shift; uplink = downlink − 8089.5 MHz
 - LNB drift corrected from the lower CW beacon
 - **Automatic uplink correction**: your own transmission is found on the downlink
@@ -55,7 +56,7 @@ narrow-band uplink, never on the beacons.
   CQ green, a worked station from a new locator purple, worked ones dim, calls to you red;
   the country of each CQ is shown, and a new DXCC entity or grid square can be shown
   and/or sounded as an alert (country file cty.dat taken from WSJT-X or JTDX)
-- **Log window**: the whole log (date, UTC, call, mode, reports, name, locator), scrolling
+- **Log**: the whole log (date, UTC, call, mode, reports, name, locator), scrolling
   with new contacts; SSB and CW contacts entered by hand into the same ADIF file, and any
   contact corrected with a double click
 - **Radios**: ADALM-Pluto and LibreSDR (AD936x, libiio) to receive and transmit; an
@@ -68,7 +69,8 @@ narrow-band uplink, never on the beacons.
 - **Transmit display**: microphone peaks, ALC, compressor, time left, and the own
   signal's strength against the beacon (BCN) with a warning when it is stronger
 - **Recorded voice messages** (three, 30 s each), the **last echo** played back, an
-  **automatic notch**, receive filter and AGC settings, waterfall contrast and peak trace
+  **automatic notch**, receive filter and AGC settings, waterfall
+  brightness and contrast, peak trace
 - **Other programs** on this computer: rigctld (Hamlib) for loggers and WSJT-X's UDP
   messages for GridTracker and JTAlert, both off unless switched on
 - **Distance** in the log and beside FT8/FT4 calls; the dish's azimuth, elevation and LNB
@@ -99,7 +101,7 @@ QO-100 (Es'hail-2) uydusunun dar bant transponderi için full duplex SSB ve FT8/
 alıcı-verici. Tek bir ADALM-Pluto (veya Ethernet/USB ile bağlı benzer AD936x cihaz) ile
 10 GHz'de dinlerken aynı anda 2.4 GHz'de yayın yapılır.
 
-**Durum: 0.8.0.** SSB, FT8, beacon kilidi ve otomatik uplink
+**Durum: 0.9.0.** SSB, FT8, beacon kilidi ve otomatik uplink
 düzeltmesi Ethernet'li Pluto ile yayında kullanılıyor; CW gönderimi yeni. Windows (64 ve
 32 bit) ve Linux paketleri [sürümler](https://github.com/sozden/QO-ALL/releases) sayfasında;
 Windows'ta açıp `qo-all.exe`'yi çalıştırmak yeterli, Linux'ta `INSTALL.txt`'ye bakın. Hata ve önerileri [issues](https://github.com/sozden/QO-ALL/issues)
@@ -118,7 +120,7 @@ kulaklık için VOX, PTT, kompresör, çıkış gücü, zaman aşımı, ton; WSJ
 **ADIF loguna** (QO-ALL'ın kendi ya da WSJT-X'in `wsjtx_log.adi` dosyası), LoTW'nin
 istediği uydu alanlarıyla. Çözülen mesajlar loga göre renklenir: yeni istasyonun CQ'su
 yeşil, çalışılmış istasyonun yeni lokatörü mor, çalışılmışlar soluk, size gelenler kırmızı.
-**Log penceresi**: tüm log (tarih, UTC, çağrı, mod, raporlar, isim, lokatör) kayarak
+**Log**: tüm log (tarih, UTC, çağrı, mod, raporlar, isim, lokatör) kayarak
 izlenir; SSB ve CW QSO'ları aynı ADIF dosyasına elle girilir, her kayıt çift tıklamayla
 düzeltilir. Tune düğmesi her modda (SSB'de 1 kHz ton).
 **S-metre** (S birimleri gürültü tabanından, S/N dB olarak), tek adımda kalibre edilen
@@ -127,8 +129,9 @@ Ethernet'li Pluto 0.6 MS/s (cihazda FIR filtresi); USB'de ve LibreSDR gibi gigab
 cihazlarda 2.4 MS/s.
 **Yayın göstergesi**: mikrofon tepeleri, ALC, kompresör, kalan süre ve kendi sinyalinin
 beacon'a göre gücü (BCN), beacon'dan güçlüyse uyarı. **Kayıtlı ses mesajları** (üç, 30'ar
-sn), **son yankı**, **otomatik çentik**, alma filtresi ve AGC, şelale kontrastı ve tepe
-izi. **Diğer programlar**: loglayıcılar için rigctld (Hamlib) ve GridTracker/JTAlert için
+sn), **son yankı**, **otomatik çentik**, alma filtresi ve AGC, şelale parlaklığı ve
+kontrastı, tepe izi. Yakınlaştırınca bandın tamamı spektrumun üstünde **bant şeridinde**
+kalır, tıklayınca oraya gidilir. **Diğer programlar**: loglayıcılar için rigctld (Hamlib) ve GridTracker/JTAlert için
 WSJT-X UDP mesajları (açılmadıkça kapalı). Logda ve FT8/FT4'te **uzaklık**, lokatörünüz
 için çanak azimut/yükseliş/LNB açısı; kendi CQ'nuzdan gelen QSO'dan sonra birkaç CQ daha.
 **Cihazlar**: alma ve gönderme için ADALM-Pluto ve LibreSDR (AD936x); yalnızca alma için

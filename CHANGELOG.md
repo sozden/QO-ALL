@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.0 — 2026-12-20
+
+- **New look**: the window is laid out as a desktop instrument program. The receiver's
+  controls stand at the left, the transmitter's at the right with TX, Tune and PTT always
+  at the foot, and the frequencies, spectrum, decoders and log between them. Dark and
+  light theme.
+- **Band strip**: with the spectrum zoomed in, the whole transponder stays in sight above
+  it, with its band plan. A click goes there.
+- **Waterfall brightness**, next to the contrast: how light its background is. The
+  waterfall has a time scale.
+- **Menu bar** and a **status bar** with the radio, its sample rate, the LNB's error, the
+  connected programs and the UTC clock. The settings open in a window of their own.
+- **Scales on the transmit levels**, and an S-meter with an S/N scale.
+- **Tables** with headings for the decoded messages and the log; contacts are entered in
+  a dialogue.
+
 ## 0.8.0 — 2026-12-15
 
 - **CW keyed by hand keeps its gaps**: with a straight key the silence between the

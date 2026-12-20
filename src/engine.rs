@@ -327,6 +327,8 @@ pub struct Engine {
     pub events: Receiver<Event>,
     /// Part of the received band the spectrum shows (relative to the tuned centre).
     pub view: Arc<Mutex<View>>,
+    /// The band of the overview line that comes with every frame.
+    pub over: Arc<Mutex<View>>,
     pub listener: Listener,
     pub volume: Volume,
     pub beacon: SharedBeacon,
@@ -393,12 +395,14 @@ impl Engine {
         selfcheck.spawn(channel());
         let spectrum_rx = channel();
         let view = Arc::new(Mutex::new(View::full(config.sample_rate)));
+        let over = Arc::new(Mutex::new(View::full(config.sample_rate)));
         {
+            let over = over.clone();
             let (view, events, notify) = (view.clone(), ev_tx.clone(), notify.clone());
             thread::Builder::new()
                 .name("spectrum".into())
                 .spawn(move || {
-                    source::spectrum_worker(spectrum_rx, view, |f| {
+                    source::spectrum_worker(spectrum_rx, view, over, |f| {
                         let ok = events.send(Event::Frame(f)).is_ok();
                         notify();
                         ok
@@ -466,6 +470,7 @@ impl Engine {
             commands: cmd_tx,
             events: ev_rx,
             view,
+            over,
             listener,
             volume: playback.volume.clone(),
             beacon,

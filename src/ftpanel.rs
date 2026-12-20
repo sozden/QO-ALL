@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, vec2};
+use eframe::egui::{self, Color32, RichText, vec2};
 
 use std::collections::HashSet;
 
@@ -20,8 +20,8 @@ use qo_all::ft8::{FT8, Protocol, encode};
 use crate::settings::Settings;
 use crate::ui::{self, palette::*};
 
-/// Row colours of the band activity: dark rows with white text at night, light rows with
-/// dark text on paper.
+/// Row colours of the band activity: dark rows with white text on the dark theme, light
+/// rows with dark text on the light one.
 fn shade(night: [u8; 3], paper: [u8; 3]) -> Color32 {
     let c = if light() { paper } else { night };
     Color32::from_rgb(c[0], c[1], c[2])
@@ -33,7 +33,7 @@ fn NEW_CQ_BG() -> Color32 { shade([0x15, 0x3d, 0x28], [0xdc, 0xeb, 0xc9]) }
 #[allow(non_snake_case)]
 fn NEW_GRID_BG() -> Color32 { shade([0x34, 0x24, 0x5c], [0xe3, 0xd9, 0xf2]) }
 #[allow(non_snake_case)]
-fn WORKED() -> Color32 { shade([0x6a, 0x7b, 0x93], [0x9c, 0x8f, 0x78]) }
+fn WORKED() -> Color32 { shade([0x8b, 0x90, 0x92], [0x86, 0x8a, 0x8b]) }
 /// Alert colours: a new DXCC entity, a new grid square.
 #[allow(non_snake_case)]
 fn NEW_DXCC_BG() -> Color32 { shade([0x6b, 0x40, 0x0c], [0xf5, 0xd9, 0xa8]) }
@@ -478,77 +478,87 @@ impl FtPanel {
     }
 
     /// Band activity: all decodes, by slot; a double click picks a station.
-    pub fn activity(&mut self, ui: &mut egui::Ui, e: &Engine, p: &'static Protocol, tr: bool) {
+    pub fn activity(&mut self, head: &mut egui::Ui, ui: &mut egui::Ui, e: &Engine, p: &'static Protocol, tr: bool) {
         let t = |en: &'static str, tr_: &'static str| if tr { tr_ } else { en };
-        // The legend follows the title, and goes on to the next line when narrow.
-        ui.horizontal_wrapped(|ui| {
-            ui::caption(ui, format!("{} · {}", p.name, t("BAND ACTIVITY", "BANT ETKİNLİĞİ")), BLUE());
-            ui.add_space(8.0);
-            ui::pill(ui, t("new", "yeni"), ROW_TEXT(), NEW_CQ_BG());
-            ui::pill(ui, t("new locator", "yeni lokatör"), ROW_TEXT(), NEW_GRID_BG());
-            ui::pill(ui, t("worked", "çalışılmış"), WORKED(), RAISED());
-            ui::pill(ui, t("to me", "bana"), ROW_TEXT(), TO_ME_BG());
+        ui::title(head, format!("{} {}", p.name, t("band activity", "bant etkinliği")));
+        if let Some((text, at)) = &self.banner
+            && now_utc() - at < ALERT_SHOWN_S
+        {
+            head.add(egui::Label::new(RichText::new(text).font(ui::semi(12.5)).color(alert_color())).truncate());
+        } else {
+            // What the colours mean, as many as fit.
+            head.spacing_mut().item_spacing.x = 4.0;
+            let mut tags = vec![
+                (t("new", "yeni"), ROW_TEXT(), NEW_CQ_BG()),
+                (t("new locator", "yeni lokatör"), ROW_TEXT(), NEW_GRID_BG()),
+                (t("to me", "bana"), ROW_TEXT(), TO_ME_BG()),
+            ];
             if self.alerts.dxcc_show && self.cty.is_some() {
-                ui::pill(ui, t("new DXCC", "yeni DXCC"), ROW_TEXT(), NEW_DXCC_BG());
+                tags.push((t("new DXCC", "yeni DXCC"), ROW_TEXT(), NEW_DXCC_BG()));
             }
             if self.alerts.grid_show {
-                ui::pill(ui, t("new square", "yeni kare"), ROW_TEXT(), NEW_SQUARE_BG());
+                tags.push((t("new square", "yeni kare"), ROW_TEXT(), NEW_SQUARE_BG()));
             }
-            if let Some((text, at)) = &self.banner
-                && now_utc() - at < ALERT_SHOWN_S
-            {
-                ui.label(RichText::new(format!("★ {text}")).size(13.0).strong().color(alert_color()));
+            tags.push((t("worked", "çalışılmış"), WORKED(), DEEP()));
+            for (text, fg, bg) in tags {
+                if head.available_width() < 10.0 + 6.5 * text.chars().count() as f32 {
+                    break;
+                }
+                ui::tag(head, text, fg, bg);
             }
-        });
+        }
         let worker = if std::ptr::eq(p, &FT8) { &e.ft8 } else { &e.ft4 };
         let messages = worker.messages();
-        if let Some(m) = self.rows(ui, &messages, t("Double click: call this station", "Çift tık: bu istasyonu çağır")) {
+        if let Some(m) = self.rows(ui, &messages, t("Double click: call this station", "Çift tık: bu istasyonu çağır"), tr) {
             self.pick(&m, p, true, tr);
         }
     }
 
     /// Decoded messages in the colours of what they are, newest at the bottom; returns
     /// the one double clicked.
-    pub fn rows(&self, ui: &mut egui::Ui, messages: &[Ft8Message], tip: &str) -> Option<Ft8Message> {
+    pub fn rows(&self, ui: &mut egui::Ui, messages: &[Ft8Message], tip: &str, tr: bool) -> Option<Ft8Message> {
+        let t = |en: &'static str, tr_: &'static str| if tr { tr_ } else { en };
         let shown = &messages[messages.len().saturating_sub(SHOWN)..];
-        let mut picked = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let mut last_slot = None;
-            for m in shown {
-                if last_slot.is_some_and(|s| s != m.slot) {
-                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
-                    ui.painter().line_segment([r.left_center(), r.right_center()], egui::Stroke::new(1.0, BORDER()));
+        let col = |head, width, right, drop| ui::Col { head, width, right, drop };
+        let cols = [
+            col("UTC", 54.0, false, 0),
+            col("dB", 36.0, true, 0),
+            col("DT", 40.0, true, 4),
+            col("Hz", 44.0, true, 3),
+            col(t("Message", "Mesaj"), -170.0, false, 0),
+            col(t("Country", "Ülke"), 104.0, false, 2),
+            col("km", 50.0, true, 1),
+        ];
+        let row = |k: usize| {
+            let m = &shown[k];
+            let parsed = parse(&m.text);
+            let (bg, fg) = self.colors(&m.text);
+            let country = match (&parsed, &self.cty) {
+                (Parsed::Cq { from, .. }, Some(c)) => c.entity(from).map_or(String::new(), |e| e.name.clone()),
+                _ => String::new(),
+            };
+            let km = match &parsed {
+                Parsed::Cq { grid: Some(g), .. } | Parsed::Directed { payload: Payload::Grid(g), .. } => {
+                    qo_all::geo::distance_km(&self.seq.my_grid, g).map_or(String::new(), |d| format!("{d:.0}"))
                 }
-                last_slot = Some(m.slot);
-                let (bg, fg) = self.colors(&m.text);
-                let mut text = format!("{} {:+3.0} {:+4.1} {:4.0}  {}", hms(m.slot), m.snr_db, m.dt_s, m.audio_hz, m.text);
-                let parsed = parse(&m.text);
-                if let (Parsed::Cq { from, .. }, Some(c)) = (&parsed, &self.cty)
-                    && let Some(entity) = c.entity(from)
-                {
-                    text += &format!("   {}", entity.name);
-                }
-                if let Parsed::Cq { grid: Some(g), .. } | Parsed::Directed { payload: Payload::Grid(g), .. } = &parsed
-                    && let Some(d) = qo_all::geo::distance_km(&self.seq.my_grid, g)
-                {
-                    text += &format!("  {d:.0} km");
-                }
-                let frame = egui::Frame::new().fill(bg.unwrap_or(Color32::TRANSPARENT)).corner_radius(CornerRadius::same(3)).inner_margin(egui::Margin::symmetric(4, 1));
-                let r = frame
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        // One line per message: what does not fit is cut off with "…".
-                        ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0).color(fg)).sense(Sense::click()).selectable(false).truncate())
-                    })
-                    .inner;
-                if r.double_clicked() {
-                    picked = Some(m.clone());
-                }
-                r.on_hover_text(tip);
+                _ => String::new(),
+            };
+            ui::Row {
+                cells: vec![
+                    hms(m.slot),
+                    format!("{:+.0}", m.snr_db).replace('-', "−"),
+                    format!("{:+.1}", m.dt_s).replace('-', "−"),
+                    format!("{:.0}", m.audio_hz),
+                    m.text.clone(),
+                    country,
+                    km,
+                ],
+                fg,
+                bg,
+                rule: k > 0 && shown[k - 1].slot != m.slot,
             }
-        });
-        picked
+        };
+        ui::table(ui, "ft_rows", &cols, shown.len(), row, tip).map(|k| shown[k].clone())
     }
 
     /// Takes the station of a message as the partner; with `call` it is called at once,
@@ -570,82 +580,104 @@ impl FtPanel {
     }
 
     /// The contact's messages and what was sent.
-    pub fn qso_pane(&mut self, ui: &mut egui::Ui, tr: bool) {
-        ui::caption(ui, if tr { "QSO" } else { "QSO" }, RX());
+    pub fn qso_pane(&mut self, head: &mut egui::Ui, ui: &mut egui::Ui, tr: bool) {
+        ui::title(head, if tr { "QSO akışı" } else { "Contact" });
+        ui.painter().rect_filled(ui.max_rect(), 0.0, DEEP());
         egui::ScrollArea::vertical().id_salt("qso_lines").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            for (l, c) in &self.qso_lines {
-                ui.add(egui::Label::new(RichText::new(l).monospace().size(12.0).color(*c)).truncate());
-            }
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(7, 4)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for (l, c) in &self.qso_lines {
+                    ui.add(egui::Label::new(RichText::new(l).color(*c)).truncate());
+                }
+            });
         });
     }
 
     /// DX, the six messages, and the buttons.
-    pub fn controls(&mut self, ui: &mut egui::Ui, e: Option<&Engine>, p: &'static Protocol, armed: bool, tr: bool) {
+    pub fn controls(&mut self, head: &mut egui::Ui, ui: &mut egui::Ui, e: Option<&Engine>, p: &'static Protocol, armed: bool, tr: bool) {
         let t = |en: &'static str, tr_: &'static str| if tr { tr_ } else { en };
         let dx = self.seq.dx.clone();
-        ui.horizontal(|ui| {
-            ui::caption(ui, "DX", TX());
-            match &dx {
-                Some(d) => {
-                    ui.label(RichText::new(format!("{} {}", d.call, d.grid.clone().unwrap_or_default())).monospace().size(14.0).color(STRONG()));
-                    let rcvd = d.rcvd.map_or("—".to_string(), format_report);
-                    let sent = d.sent.map_or("—".to_string(), format_report);
-                    ui.label(RichText::new(format!("{} {sent} · {} {rcvd}", t("sent", "gön."), t("rcvd", "alı."))).size(11.0).color(MUTED()));
-                }
-                None => {
-                    ui.label(RichText::new(t("— (CQ or double click a station)", "— (CQ ya da istasyona çift tık)")).size(11.0).color(DIM()));
-                }
+        match &dx {
+            Some(d) => {
+                ui::title(head, format!("DX {} {}", d.call, d.grid.clone().unwrap_or_default()));
+                let rcvd = d.rcvd.map_or("—".to_string(), format_report);
+                let sent = d.sent.map_or("—".to_string(), format_report);
+                head.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{} {sent}, {} {rcvd}", t("sent", "verilen"), t("rcvd", "alınan"))).size(11.5).color(MUTED()));
+                });
             }
-        });
-        ui.horizontal(|ui| {
-            if ui::choice(ui, "CQ", self.seq.next == Step::Tx6 && !self.seq.done, BLUE()) {
-                if self.seq.my_call.is_empty() {
-                    self.status = t("Enter your call sign in the settings first", "Önce Ayarlar'dan çağrı işaretinizi girin").into();
-                } else {
-                    self.seq.call_cq(self.cq_odd);
-                    self.enabled = true;
-                    self.last_tx_slot = None;
-                }
-            }
-            let (label, on) = if self.enabled { (t("Tx enabled", "Tx açık"), true) } else { (t("Enable Tx", "Tx'i aç"), false) };
-            if ui::choice(ui, label, on, ALERT()) {
-                self.enabled = !self.enabled;
-                if self.enabled {
-                    self.seq.done = false;
-                }
-            }
-            if ui::choice(ui, t("Halt", "Durdur"), false, TX()) {
-                self.halt(e);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.auto_seq, t("Auto seq", "Oto sıra"));
-            ui.checkbox(&mut self.cq_odd, t("CQ in 2nd slot", "CQ 2. dilimde"))
-                .on_hover_text(t("Odd slots (WSJT-X: Tx even/1st off)", "Tek dilimler (WSJT-X: Tx even/1st kapalı)"));
-            ui.label(RichText::new(t("CQ after", "QSO sonrası CQ")).size(11.0).color(MUTED())).on_hover_text(t(
-                "After a contact that came from your CQ: CQ this many times more, then stop (0: stop at once)",
-                "Kendi CQ'nuzdan gelen bir QSO bitince bu kadar CQ daha, sonra dur (0: hemen dur)",
-            ));
-            ui.add(egui::DragValue::new(&mut self.seq.cq_after).range(0..=20));
-            ui.label(RichText::new("Tx").size(11.0).color(MUTED()));
-            let max = 2_700.0 - signal_width(p);
-            ui.add(egui::DragValue::new(&mut self.audio_hz).speed(5.0).range(300.0..=max).suffix(" Hz"));
-        });
-        ui.add_space(2.0);
-        let mut chosen = None;
-        for step in Step::ALL {
-            let text = self.seq.message(step);
-            let active = self.seq.next == step;
-            // Without a partner only the CQ makes sense.
-            let usable = step == Step::Tx6 || self.seq.dx.is_some();
-            let label = format!("{:?}  {text}", step);
-            let color = if active { STRONG() } else if usable { MUTED() } else { DIM() };
-            let r = ui.add_enabled(usable, egui::Button::selectable(active, RichText::new(label).monospace().size(12.0).color(color)));
-            if r.clicked() {
-                chosen = Some(step);
+            None => {
+                ui::title(head, "DX");
+                head.label(RichText::new(t("CQ, or double click a station", "CQ ya da istasyona çift tık")).size(11.5).color(MUTED()));
             }
         }
+        // The state stands at the foot whatever the height; the rest scrolls over it.
+        let foot = 20.0;
+        let height = (ui.available_height() - foot).max(40.0);
+        let mut chosen = None;
+        egui::ScrollArea::vertical().id_salt("ft_controls").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+            let w = ((ui.available_width() - 6.0) / 3.0).floor();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if ui::key(ui, "CQ", self.seq.next == Step::Tx6 && !self.seq.done, LIT(), vec2(w, 26.0)).clicked() {
+                    if self.seq.my_call.is_empty() {
+                        self.status = t("Enter your call sign in the settings first", "Önce Ayarlar'dan çağrı işaretinizi girin").into();
+                    } else {
+                        self.seq.call_cq(self.cq_odd);
+                        self.enabled = true;
+                        self.last_tx_slot = None;
+                    }
+                }
+                let label = if self.enabled { t("Tx enabled", "Tx açık") } else { t("Enable Tx", "Tx'i aç") };
+                if ui::key(ui, label, self.enabled, ALERT(), vec2(w, 26.0)).clicked() {
+                    self.enabled = !self.enabled;
+                    if self.enabled {
+                        self.seq.done = false;
+                    }
+                }
+                if ui::key(ui, t("Halt", "Durdur"), false, LIT(), vec2(w, 26.0)).clicked() {
+                    self.halt(e);
+                }
+            });
+            // The six messages, the next one lit.
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for step in Step::ALL {
+                    let active = self.seq.next == step;
+                    // Without a partner only the CQ makes sense.
+                    let usable = step == Step::Tx6 || self.seq.dx.is_some();
+                    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), if usable { egui::Sense::click() } else { egui::Sense::hover() });
+                    let painter = ui.painter();
+                    painter.rect_filled(r, 0.0, if active { PICKED() } else { DEEP() });
+                    if response.hovered() && usable {
+                        painter.rect_filled(r, 0.0, STRONG().gamma_multiply(0.08));
+                    }
+                    let color = if active { STRONG() } else if usable { TEXT() } else { DIM() };
+                    let font = egui::FontId::proportional(12.5);
+                    painter.text(r.left_center() + vec2(7.0, 0.0), egui::Align2::LEFT_CENTER, format!("{step:?}"), font.clone(), if active { STRONG() } else { MUTED() });
+                    painter.with_clip_rect(r.intersect(ui.clip_rect())).text(r.left_center() + vec2(42.0, 0.0), egui::Align2::LEFT_CENTER, self.seq.message(step), font, color);
+                    if response.clicked() {
+                        chosen = Some(step);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.auto_seq, t("Auto sequence", "Oto sıra"));
+                ui.checkbox(&mut self.cq_odd, t("CQ in 2nd slot", "CQ 2. dilimde"))
+                    .on_hover_text(t("Odd slots (WSJT-X: Tx even/1st off)", "Tek dilimler (WSJT-X: Tx even/1st kapalı)"));
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("CQ after", "QSO sonrası CQ")).on_hover_text(t(
+                    "After a contact that came from your CQ: CQ this many times more, then stop (0: stop at once)",
+                    "Kendi CQ'nuzdan gelen bir QSO bitince bu kadar CQ daha, sonra dur (0: hemen dur)",
+                ));
+                ui.add(egui::DragValue::new(&mut self.seq.cq_after).range(0..=20));
+                ui.add_space(8.0);
+                ui.label(t("Tx at", "Tx yeri"));
+                let max = 2_700.0 - signal_width(p);
+                ui.add(egui::DragValue::new(&mut self.audio_hz).speed(5.0).range(300.0..=max).suffix(" Hz"));
+            });
+        });
         if let Some(step) = chosen {
             self.seq.next = step;
             self.seq.repeats = 0;
@@ -655,12 +687,11 @@ impl FtPanel {
                 self.seq.choose_cq();
             }
         }
-        ui.add_space(2.0);
         let now = now_utc();
         let state = match (&self.scheduled, armed, self.enabled) {
             (_, false, true) => t("Switch TX on (right) to transmit", "Yayın için sağdaki TX'i açın").to_string(),
             (Some(s), _, _) if s.start_utc > now && self.late => format!(
-                "{} {:?} · {:.0} s · {}",
+                "{} {:?}, {:.0} s, {}",
                 t("Next", "Sıradaki"),
                 s.step,
                 s.start_utc - now,
@@ -670,13 +701,12 @@ impl FtPanel {
                     t("too late for this slot (first 2.1 s)", "bu dilime geç kalındı (ilk 2,1 sn)")
                 }
             ),
-            (Some(s), _, _) if s.start_utc > now => format!("{} {:?} · {:.0} s", t("Next", "Sıradaki"), s.step, s.start_utc - now),
+            (Some(s), _, _) if s.start_utc > now => format!("{} {:?}, {:.0} s", t("Next", "Sıradaki"), s.step, s.start_utc - now),
             (Some(s), _, _) => format!("{} {:?}", t("Starting", "Başlıyor"), s.step),
             (None, _, true) if self.seq.done => t("Sequence finished", "Sıra bitti").to_string(),
             _ => String::new(),
         };
-        let st = if self.status.is_empty() { state } else if state.is_empty() { self.status.clone() } else { format!("{state} · {}", self.status) };
-        ui.label(RichText::new(st).size(11.0).color(TX()));
-        let _ = e;
+        let st = if self.status.is_empty() { state } else if state.is_empty() { self.status.clone() } else { format!("{state}. {}", self.status) };
+        ui.add(egui::Label::new(RichText::new(&st).color(TX())).truncate()).on_hover_text(st);
     }
 }
